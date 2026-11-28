@@ -16,6 +16,8 @@
 #include "PrSDKImporterFileManagerSuite.h"
 
 #include <bcrypt.h>
+#include <delayimp.h>
+#include <atomic>
 #include <string>
 #include <cstring>
 #include <mutex>
@@ -25,13 +27,39 @@
 #include <limits>
 #include <cwchar>
 #include <cstdio>
+#include <type_traits>
+#include <unordered_map>
+
+
+struct WebMiereHostMemoryAccount
+{
+	std::mutex						mutex;
+	const PrSDKMemoryManagerSuite	*suite = nullptr;
+	csSDK_int32						suiteVersion = 0;
+	csSDK_uint32					pluginID = 0;
+	std::atomic<int64_t>			currentDynamicBytes{0};
+	int64_t							reportedDynamicBytes = 0;
+	size_t							sequentialAudioHostBytes = 0;
+	bool							legacyReserveTracked = false;
+	csSDK_uint32					legacyReservePluginID = 0;
+};
 
 
 struct WebMiereInstanceLocks
 {
-	std::recursive_mutex video;
-	std::recursive_mutex audio;
+	std::recursive_mutex			video;
+	std::recursive_mutex			audio;
+	WebMiereHostMemoryAccount		hostMemory;
 };
+
+
+struct WebMiereLegacyReserveEntry
+{
+	int64_t							totalBytes = 0;
+};
+
+static std::mutex gLegacyReserveMutex;
+static std::unordered_map<csSDK_uint32, WebMiereLegacyReserveEntry> gLegacyReserveByPluginID;
 
 
 namespace {
@@ -205,13 +233,13 @@ WebMiereSetImporterStreamFileCount(
 {
 	if (!WebMiereHasRequiredSuites(stdParms) || fileCount <= 0)
 	{
-		return false;
+		return true;
 	}
 
 	SPBasicSuite *basicSuite = stdParms->piSuites->utilFuncs->getSPBasicSuite();
-	if (basicSuite == NULL)
+	if (basicSuite == NULL || basicSuite->AcquireSuite == NULL || basicSuite->ReleaseSuite == NULL)
 	{
-		return false;
+		return true;
 	}
 
 	const void *fileManagerSuiteRaw = NULL;
@@ -229,15 +257,21 @@ WebMiereSetImporterStreamFileCount(
 				kPrSDKImporterFileManagerSuite,
 				kPrSDKImporterFileManagerSuiteVersion);
 		}
-		return false;
+		// Non-Premiere MediaCore hosts (e.g. After Effects) may not expose
+		// Importer File Manager Suite v4; skip the optional count notification.
+		return true;
 	}
 
-	const prSuiteError setResult = fileManagerSuite->SetImporterStreamFileCount(
-		importerID, streamIndex, fileCount);
+	prSuiteError setResult = suiteError_NoError;
+	if (fileManagerSuite->SetImporterStreamFileCount != NULL)
+	{
+		setResult = fileManagerSuite->SetImporterStreamFileCount(
+			importerID, streamIndex, fileCount);
+	}
 	basicSuite->ReleaseSuite(
 		kPrSDKImporterFileManagerSuite,
 		kPrSDKImporterFileManagerSuiteVersion);
-	return setResult == suiteError_NoError;
+	return setResult == suiteError_NoError || setResult == suiteError_NotImplemented;
 }
 
 
@@ -255,15 +289,463 @@ WebMiereDisposePrivateDataHandle(imStdParms *stdParms, ImporterLocalRecH ldataH,
 }
 
 
+static csSDK_uint32
+WebMiereClampReserveBytes(int64_t bytes) noexcept
+{
+	if (bytes <= 0)
+	{
+		return 0u;
+	}
+	const int64_t maxU32 = static_cast<int64_t>((std::numeric_limits<csSDK_uint32>::max)());
+	return (bytes > maxU32) ? (std::numeric_limits<csSDK_uint32>::max)() : static_cast<csSDK_uint32>(bytes);
+}
+
+
+// Thread-safe, lock-free accounting update; safe to invoke from background workers.
+// Never calls into Premiere suites directly.
+static void
+WebMiereAdjustHostMemory(void *ctx, int64_t deltaBytes) noexcept
+{
+	if (ctx == nullptr || deltaBytes == 0)
+	{
+		return;
+	}
+	auto *account = static_cast<WebMiereHostMemoryAccount*>(ctx);
+	account->currentDynamicBytes.fetch_add(deltaBytes, std::memory_order_acq_rel);
+}
+
+
+enum class WebMiereHostMemorySyncMode
+{
+	kSyncToCurrent = 0,
+	kSettleReportedOnly = 1,
+	kResetAndSettle = 2
+};
+
+
+// Must only be called on a Premiere host thread inside xImportEntry selectors,
+// with NO video/audio/EditingCache locks held. Releases all internal locks
+// before calling into PrSDKMemoryManagerSuite to prevent re-entrant deadlocks.
+// Returns true if no host call was needed or the host call succeeded.
+static bool
+WebMiereSyncHostMemoryAccount(WebMiereHostMemoryAccount *account, WebMiereHostMemorySyncMode mode) noexcept
+{
+	if (account == nullptr)
+	{
+		return true;
+	}
+
+	const PrSDKMemoryManagerSuite *suite = nullptr;
+	csSDK_int32 suiteVersion = 0;
+	csSDK_uint32 pluginID = 0;
+	int64_t diff = 0;
+	bool useV4 = false;
+	bool useLegacy = false;
+	int64_t legacyTotal = 0;
+
+	{
+		std::lock_guard<std::mutex> lock(account->mutex);
+		if (mode == WebMiereHostMemorySyncMode::kResetAndSettle)
+		{
+			account->currentDynamicBytes.store(0, std::memory_order_release);
+			account->sequentialAudioHostBytes = 0;
+		}
+
+		int64_t target = (mode == WebMiereHostMemorySyncMode::kSyncToCurrent)
+			? account->currentDynamicBytes.load(std::memory_order_acquire)
+			: 0;
+		if (target < 0)
+		{
+			target = 0;
+		}
+		if (account->suite == nullptr)
+		{
+			return account->reportedDynamicBytes == 0;
+		}
+
+		diff = target - account->reportedDynamicBytes;
+		if (diff == 0)
+		{
+			return true;
+		}
+
+		suite = account->suite;
+		suiteVersion = account->suiteVersion;
+		pluginID = account->pluginID;
+
+		if (suiteVersion >= kPrSDKMemoryManagerSuiteVersion4 &&
+			suite->AdjustReservedMemorySize != nullptr)
+		{
+			useV4 = true;
+			account->reportedDynamicBytes = target;
+		}
+		else if (suite->ReserveMemory != nullptr)
+		{
+			useLegacy = true;
+			const csSDK_uint32 reserveId =
+				account->legacyReserveTracked ? account->legacyReservePluginID : pluginID;
+			pluginID = reserveId;
+			account->reportedDynamicBytes = target;
+			try
+			{
+				std::lock_guard<std::mutex> legLock(gLegacyReserveMutex);
+				auto &entry = gLegacyReserveByPluginID[reserveId];
+				entry.totalBytes += diff;
+				if (entry.totalBytes < 0)
+				{
+					entry.totalBytes = 0;
+				}
+				legacyTotal = entry.totalBytes;
+				if (entry.totalBytes == 0)
+				{
+					gLegacyReserveByPluginID.erase(reserveId);
+				}
+			}
+			catch (...)
+			{
+				account->reportedDynamicBytes -= diff;
+				return false;
+			}
+			account->legacyReserveTracked = (target != 0);
+			account->legacyReservePluginID = (target != 0) ? reserveId : 0;
+		}
+		else
+		{
+			return account->reportedDynamicBytes == 0;
+		}
+	}
+
+	if (useV4)
+	{
+		const prSuiteError err = suite->AdjustReservedMemorySize(
+			pluginID,
+			static_cast<csSDK_int64>(diff));
+		if (err != suiteError_NoError)
+		{
+			std::lock_guard<std::mutex> lock(account->mutex);
+			account->reportedDynamicBytes -= diff;
+			if (account->reportedDynamicBytes < 0)
+			{
+				account->reportedDynamicBytes = 0;
+			}
+			return false;
+		}
+	}
+	else if (useLegacy)
+	{
+		const prSuiteError err = suite->ReserveMemory(
+			pluginID,
+			WebMiereClampReserveBytes(legacyTotal));
+		if (err != suiteError_NoError)
+		{
+			std::lock_guard<std::mutex> lock(account->mutex);
+			account->reportedDynamicBytes -= diff;
+			if (account->reportedDynamicBytes < 0)
+			{
+				account->reportedDynamicBytes = 0;
+			}
+			try
+			{
+				std::lock_guard<std::mutex> legLock(gLegacyReserveMutex);
+				auto it = gLegacyReserveByPluginID.find(pluginID);
+				if (it != gLegacyReserveByPluginID.end())
+				{
+					it->second.totalBytes -= diff;
+					if (it->second.totalBytes <= 0)
+					{
+						gLegacyReserveByPluginID.erase(it);
+					}
+				}
+				else if (diff < 0)
+				{
+					gLegacyReserveByPluginID[pluginID].totalBytes = -diff;
+				}
+			}
+			catch (...)
+			{
+			}
+			account->legacyReserveTracked = (account->reportedDynamicBytes != 0);
+			account->legacyReservePluginID = account->legacyReserveTracked ? pluginID : 0;
+			return false;
+		}
+		else
+		{
+			// Converge if another stream sharing pluginID updated concurrently while unlocked.
+			for (int retry = 0; retry < 4; ++retry)
+			{
+				int64_t latestTotal = 0;
+				{
+					std::lock_guard<std::mutex> legLock(gLegacyReserveMutex);
+					auto it = gLegacyReserveByPluginID.find(pluginID);
+					if (it != gLegacyReserveByPluginID.end())
+					{
+						latestTotal = it->second.totalBytes;
+					}
+				}
+				if (latestTotal == legacyTotal)
+				{
+					break;
+				}
+				legacyTotal = latestTotal;
+				if (suite->ReserveMemory(pluginID, WebMiereClampReserveBytes(legacyTotal)) != suiteError_NoError)
+				{
+					break;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+
+class WebMiereHostMemorySyncGuard
+{
+public:
+	WebMiereHostMemorySyncGuard() noexcept : mAccount(nullptr) {}
+	~WebMiereHostMemorySyncGuard() noexcept
+	{
+		if (mAccount != nullptr)
+		{
+			WebMiereSyncHostMemoryAccount(mAccount, WebMiereHostMemorySyncMode::kSyncToCurrent);
+		}
+	}
+	WebMiereHostMemorySyncGuard(const WebMiereHostMemorySyncGuard&) = delete;
+	WebMiereHostMemorySyncGuard& operator=(const WebMiereHostMemorySyncGuard&) = delete;
+
+	void Attach(ImporterLocalRecP ldata) noexcept
+	{
+		if (ldata != NULL && ldata->locks != NULL)
+		{
+			mAccount = &reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory;
+		}
+	}
+
+private:
+	WebMiereHostMemoryAccount *mAccount;
+};
+
+
+static HostMemoryTracker
+WebMiereHostMemoryTracker(ImporterLocalRecP ldata) noexcept
+{
+	if (ldata == NULL || ldata->locks == NULL)
+	{
+		return {};
+	}
+	return {
+		&WebMiereAdjustHostMemory,
+		&reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory
+	};
+}
+
+
+static void
+WebMiereReleaseSequentialAudioHostMemory(ImporterLocalRecP ldata) noexcept
+{
+	if (ldata == NULL || ldata->locks == NULL)
+	{
+		return;
+	}
+	auto *account = &reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory;
+	size_t bytes = 0;
+	{
+		std::lock_guard<std::mutex> lock(account->mutex);
+		bytes = account->sequentialAudioHostBytes;
+		account->sequentialAudioHostBytes = 0;
+	}
+	if (bytes > 0)
+	{
+		WebMiereAdjustHostMemory(account, -static_cast<int64_t>(bytes));
+	}
+}
+
+
+static void
+WebMiereSettleHostMemory(ImporterLocalRecP ldata) noexcept
+{
+	if (ldata == NULL || ldata->locks == NULL)
+	{
+		return;
+	}
+	WebMiereSyncHostMemoryAccount(
+		&reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory,
+		WebMiereHostMemorySyncMode::kResetAndSettle);
+}
+
+
+static void
+WebMiereAcquireMemoryManagerSuite(imStdParms *stdParms, ImporterLocalRecP ldata)
+{
+	if (ldata == NULL || ldata->MemoryManagerSuite != NULL)
+	{
+		return;
+	}
+	if (ldata->BasicSuite == NULL && WebMiereHasRequiredSuites(stdParms))
+	{
+		ldata->BasicSuite = stdParms->piSuites->utilFuncs->getSPBasicSuite();
+	}
+	if (ldata->BasicSuite == NULL ||
+		ldata->BasicSuite->AcquireSuite == NULL ||
+		ldata->BasicSuite->ReleaseSuite == NULL)
+	{
+		return;
+	}
+
+	static const csSDK_int32 kVersions[] = {
+		kPrSDKMemoryManagerSuiteVersion4,
+		kPrSDKMemoryManagerSuiteVersion3,
+		kPrSDKMemoryManagerSuiteVersion2,
+		kPrSDKMemoryManagerSuiteVersion1
+	};
+	for (csSDK_int32 ver : kVersions)
+	{
+		const void *raw = NULL;
+		if (ldata->BasicSuite->AcquireSuite(kPrSDKMemoryManagerSuite, ver, &raw) == kSPNoError)
+		{
+			if (raw != NULL)
+			{
+				ldata->MemoryManagerSuite =
+					const_cast<PrSDKMemoryManagerSuite*>(static_cast<const PrSDKMemoryManagerSuite*>(raw));
+				ldata->memoryManagerSuiteVersion = ver;
+				return;
+			}
+			ldata->BasicSuite->ReleaseSuite(kPrSDKMemoryManagerSuite, ver);
+		}
+	}
+}
+
+
+static bool
+WebMiereAcquireCoreSuites(imStdParms *stdParms, ImporterLocalRecP ldata)
+{
+	if (ldata == NULL)
+	{
+		return false;
+	}
+	if (ldata->BasicSuite == NULL && WebMiereHasRequiredSuites(stdParms))
+	{
+		ldata->BasicSuite = stdParms->piSuites->utilFuncs->getSPBasicSuite();
+	}
+	if (ldata->BasicSuite != NULL &&
+		ldata->BasicSuite->AcquireSuite != NULL &&
+		ldata->BasicSuite->ReleaseSuite != NULL)
+	{
+		auto acquireSlot = [&](const char *name, csSDK_int32 ver, auto **slot)
+		{
+			if (*slot != NULL)
+			{
+				return;
+			}
+			const void *raw = NULL;
+			if (ldata->BasicSuite->AcquireSuite(name, ver, &raw) == kSPNoError)
+			{
+				if (raw != NULL)
+				{
+					using SuiteT = std::remove_pointer_t<std::decay_t<decltype(*slot)>>;
+					*slot = const_cast<SuiteT*>(static_cast<const SuiteT*>(raw));
+				}
+				else
+				{
+					ldata->BasicSuite->ReleaseSuite(name, ver);
+				}
+			}
+		};
+
+		acquireSlot(kPrSDKPPixCreatorSuite, kPrSDKPPixCreatorSuiteVersion, &ldata->PPixCreatorSuite);
+		acquireSlot(kPrSDKPPixSuite,        kPrSDKPPixSuiteVersion,        &ldata->PPixSuite);
+		acquireSlot(kPrSDKPPix2Suite,       kPrSDKPPix2SuiteVersion,       &ldata->PPix2Suite);
+		acquireSlot(kPrSDKTimeSuite,        kPrSDKTimeSuiteVersion,        &ldata->TimeSuite);
+		WebMiereAcquireMemoryManagerSuite(stdParms, ldata);
+	}
+
+	return ldata->PPixCreatorSuite != NULL &&
+		   ldata->PPixSuite != NULL &&
+		   ldata->TimeSuite != NULL;
+}
+
+
+static void
+WebMiereConfigureHostMemoryAccount(ImporterLocalRecP ldata, csSDK_uint32 pluginID) noexcept
+{
+	if (ldata == NULL || ldata->locks == NULL)
+	{
+		return;
+	}
+	auto *account = &reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory;
+	bool needResync = false;
+	{
+		std::lock_guard<std::mutex> lock(account->mutex);
+		const bool changingActiveId =
+			(account->reportedDynamicBytes != 0) &&
+			(account->pluginID != pluginID) &&
+			(pluginID != 0);
+		if (!changingActiveId)
+		{
+			account->suite = ldata->MemoryManagerSuite;
+			account->suiteVersion = ldata->memoryManagerSuiteVersion;
+			if (pluginID != 0 || account->pluginID == 0)
+			{
+				account->pluginID = pluginID;
+			}
+			return;
+		}
+		needResync = true;
+	}
+
+	if (needResync)
+	{
+		bool settledOldId = false;
+		for (int attempt = 0; attempt < 4; ++attempt)
+		{
+			if (!WebMiereSyncHostMemoryAccount(account, WebMiereHostMemorySyncMode::kSettleReportedOnly))
+			{
+				return;
+			}
+			std::lock_guard<std::mutex> lock(account->mutex);
+			if (account->reportedDynamicBytes == 0)
+			{
+				account->suite = ldata->MemoryManagerSuite;
+				account->suiteVersion = ldata->memoryManagerSuiteVersion;
+				account->pluginID = pluginID;
+				settledOldId = true;
+				break;
+			}
+		}
+		if (settledOldId)
+		{
+			WebMiereSyncHostMemoryAccount(account, WebMiereHostMemorySyncMode::kSyncToCurrent);
+		}
+	}
+}
+
+
 static void
 WebMiereReleaseSuites(ImporterLocalRecP ldata)
 {
-	if (ldata == NULL || ldata->BasicSuite == NULL)
+	if (ldata == NULL)
+	{
+		return;
+	}
+	if (ldata->locks != NULL)
+	{
+		WebMiereSettleHostMemory(ldata);
+		auto *account = &reinterpret_cast<WebMiereInstanceLocks*>(ldata->locks)->hostMemory;
+		std::lock_guard<std::mutex> lock(account->mutex);
+		account->suite = nullptr;
+		account->suiteVersion = 0;
+	}
+	if (ldata->BasicSuite == NULL)
 	{
 		return;
 	}
 
 	SPBasicSuite *bs = ldata->BasicSuite;
+	if (ldata->MemoryManagerSuite != NULL)
+	{
+		bs->ReleaseSuite(kPrSDKMemoryManagerSuite, ldata->memoryManagerSuiteVersion);
+		ldata->MemoryManagerSuite = NULL;
+		ldata->memoryManagerSuiteVersion = 0;
+	}
 	if (ldata->PPixCreatorSuite != NULL)
 	{
 		bs->ReleaseSuite(kPrSDKPPixCreatorSuite, kPrSDKPPixCreatorSuiteVersion);
@@ -312,6 +794,36 @@ WebMiereComputeFrameRatePrTime(PrTime ticksPerSecond, int frameRateNum, int fram
 		return false;
 	}
 	*outPrTime = prTime;
+	return true;
+}
+
+
+static bool
+WebMiereEnsureFrameRatePrTime(ImporterLocalRecP ldata)
+{
+	if (ldata == NULL ||
+		ldata->TimeSuite == NULL ||
+		ldata->TimeSuite->GetTicksPerSecond == NULL)
+	{
+		return false;
+	}
+
+	PrTime ticksPerSecond = 0;
+	if (ldata->TimeSuite->GetTicksPerSecond(&ticksPerSecond) != suiteError_NoError)
+	{
+		return false;
+	}
+
+	PrTime frameRatePrTime = 0;
+	if (!WebMiereComputeFrameRatePrTime(
+			ticksPerSecond,
+			ldata->frameRateScale,
+			ldata->frameRateSampleSize,
+			&frameRatePrTime))
+	{
+		return false;
+	}
+	ldata->frameRatePrTime = frameRatePrTime;
 	return true;
 }
 
@@ -446,10 +958,37 @@ static prMALError CreateOutputPPix(ImporterLocalRecP ldata, PPixHand *outFrame,
 static void       DisposeOutputPPix(ImporterLocalRecP ldata, PPixHand *outFrame);
 #if WEBMIERE_ENABLE_YUV420P_RETURN
 
-static bool       TryGetSourceVideoYUV420P(ImporterLocalRecP ldata, imSourceVideoRec *sourceVideoRec,
+static prMALError TryGetSourceVideoYUV420P(ImporterLocalRecP ldata, imSourceVideoRec *sourceVideoRec,
 										   const WebMiereOutputFormat &outFmt, VideoDecoder *decoder,
 										   int64_t theFrame);
 #endif
+
+
+static csSDK_int32
+WebMiereVideoSubTypeForCodec(WebMiereCodec codec) noexcept
+{
+	switch (codec)
+	{
+		case WEBMIERE_CODEC_VP9: return WEBMIERE_VIDEO_SUBTYPE_VP9;
+		case WEBMIERE_CODEC_AV1: return WEBMIERE_VIDEO_SUBTYPE_AV1;
+		default:                 return imSubTypeUnknown;
+	}
+}
+
+
+static prMALError
+MapSuiteErrorToImporterError(prSuiteError err) noexcept
+{
+	if (err == suiteError_NoError)
+	{
+		return malNoError;
+	}
+	if (err == suiteError_OutOfMemory)
+	{
+		return imMemErr;
+	}
+	return imOtherErr;
+}
 
 
 static bool
@@ -485,6 +1024,7 @@ ReleaseOpenResources(
 			{
 				delete ldata->sequentialAudioDecoder;
 				ldata->sequentialAudioDecoder = NULL;
+				WebMiereReleaseSequentialAudioHostMemory(ldata);
 			}
 		}
 	}
@@ -503,6 +1043,11 @@ ReleaseOpenResources(
 	{
 		CloseHandle(ldata->fileRef);
 		ldata->fileRef = imInvalidHandleValue;
+	}
+
+	if (ldata)
+	{
+		WebMiereSettleHostMemory(ldata);
 	}
 }
 
@@ -564,6 +1109,7 @@ constexpr DWORD kWebMiereRuntimePathMax = 4096;
 
 struct WebMiereRuntimeLoaderState
 {
+	bool					attempted;
 	bool					ok;
 	bool					logged;
 	DWORD					error;
@@ -576,7 +1122,8 @@ struct WebMiereRuntimeLoaderState
 	wchar_t					cudartPath[kWebMiereRuntimePathMax];
 };
 
-static std::once_flag gRuntimeLoaderOnce;
+static std::mutex gRuntimeLoaderMutex;
+static std::atomic<bool> gRuntimeLoadedFast{false};
 static WebMiereRuntimeLoaderState gRuntimeLoaderState = {};
 
 static bool
@@ -960,9 +1507,61 @@ WebMiereLoadRuntimeDllFromDir(WebMiereRuntimeLoaderState *state, const wchar_t *
 
 
 static void
-WebMiereRuntimeLoaderOnce()
+WebMiereReleaseRuntimeResourcesLocked(WebMiereRuntimeLoaderState *state)
 {
-	WebMiereRuntimeLoaderState *state = &gRuntimeLoaderState;
+	if (state == nullptr)
+	{
+		return;
+	}
+
+	static const char *const kDelayLoadedDlls[] = {
+		"avformat-62.dll",
+		"avcodec-62.dll",
+		"swscale-9.dll",
+		"swresample-6.dll",
+		"avutil-60.dll",
+		"nppig64_12.dll",
+		"nppidei64_12.dll",
+		"nppicc64_12.dll",
+		"cudart64_12.dll"
+	};
+	for (const char *dllName : kDelayLoadedDlls)
+	{
+		__FUnloadDelayLoadedDLL2(dllName);
+	}
+
+	for (int i = state->moduleCount - 1; i >= 0; --i)
+	{
+		if (state->modules[i] != nullptr)
+		{
+			FreeLibrary(state->modules[i]);
+			state->modules[i] = nullptr;
+		}
+	}
+	state->moduleCount = 0;
+
+	for (int i = state->dirCount - 1; i >= 0; --i)
+	{
+		if (state->dirCookies[i] != nullptr)
+		{
+			RemoveDllDirectory(state->dirCookies[i]);
+			state->dirCookies[i] = nullptr;
+		}
+	}
+	state->dirCount = 0;
+	state->cudartPath[0] = 0;
+}
+
+
+static void
+WebMiereLoadRuntimeLocked(WebMiereRuntimeLoaderState *state)
+{
+	state->attempted = true;
+	state->ok = false;
+	state->error = 0;
+	state->errorPath[0] = 0;
+	state->errorMessage[0] = 0;
+
 	wchar_t pluginDir[kWebMiereRuntimePathMax] = {};
 	wchar_t ffmpegDir[kWebMiereRuntimePathMax] = {};
 	wchar_t nvidiaDir[kWebMiereRuntimePathMax] = {};
@@ -991,6 +1590,7 @@ WebMiereRuntimeLoaderOnce()
 		!WebMiereLoadRuntimeDllFromDir(state, ffmpegDir, L"avcodec-62.dll") ||
 		!WebMiereLoadRuntimeDllFromDir(state, ffmpegDir, L"avformat-62.dll"))
 	{
+		WebMiereReleaseRuntimeResourcesLocked(state);
 		return;
 	}
 
@@ -1001,13 +1601,41 @@ WebMiereRuntimeLoaderOnce()
 static bool
 WebMiereEnsureRuntimeLoaded()
 {
-	std::call_once(gRuntimeLoaderOnce, WebMiereRuntimeLoaderOnce);
+	if (gRuntimeLoadedFast.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+
+	std::lock_guard<std::mutex> lock(gRuntimeLoaderMutex);
+	if (!gRuntimeLoaderState.attempted)
+	{
+		WebMiereLoadRuntimeLocked(&gRuntimeLoaderState);
+		if (gRuntimeLoaderState.ok)
+		{
+			gRuntimeLoadedFast.store(true, std::memory_order_release);
+		}
+	}
 	if (!gRuntimeLoaderState.ok)
 	{
 		WebMiereLogRuntimeFailureOnce(&gRuntimeLoaderState);
 		return false;
 	}
 	return true;
+}
+
+
+static void
+WebMiereUnloadRuntime()
+{
+	std::lock_guard<std::mutex> lock(gRuntimeLoaderMutex);
+	gRuntimeLoadedFast.store(false, std::memory_order_release);
+	WebMiereReleaseRuntimeResourcesLocked(&gRuntimeLoaderState);
+	gRuntimeLoaderState.attempted = false;
+	gRuntimeLoaderState.ok = false;
+	gRuntimeLoaderState.logged = false;
+	gRuntimeLoaderState.error = 0;
+	gRuntimeLoaderState.errorPath[0] = 0;
+	gRuntimeLoaderState.errorMessage[0] = 0;
 }
 }
 
@@ -1020,6 +1648,11 @@ PREMPLUGENTRY DllExport xImportEntry(
 {
 	try
 	{
+		if (selector == imShutdown)
+		{
+			return SDKShutdown(stdParms);
+		}
+
 		if (!MinaReadyOnce())
 		{
 			return imOtherErr;
@@ -1037,10 +1670,6 @@ PREMPLUGENTRY DllExport xImportEntry(
 			case imInit:
 				result = SDKInit(stdParms,
 								  reinterpret_cast<imImportInfoRec*>(param1));
-				break;
-
-			case imShutdown:
-				result = SDKShutdown(stdParms);
 				break;
 
 			case imGetIndFormat:
@@ -1204,6 +1833,7 @@ static prMALError
 SDKShutdown(imStdParms *stdParms)
 {
 	(void)stdParms;
+	WebMiereUnloadRuntime();
 	return malNoError;
 }
 
@@ -1220,32 +1850,34 @@ SDKGetIndFormat(
 		return imOtherErr;
 	}
 	prMALError	result			= malNoError;
-	char		formatName[256]	= WEBMIERE_FORMAT_NAME;
-	char		shortName[32]	= WEBMIERE_FORMAT_SHORT;
 
 	switch (index)
 	{
 		case 0:
 		{
-			char ext[256] = "webm";
+			std::memset(formatRec, 0, sizeof(*formatRec));
 			formatRec->filetype			= WEBMIERE_FILETYPE_WEBM;
 			formatRec->canWriteTimecode	= kPrFalse;
+			formatRec->canWriteMetaData	= kPrFalse;
 			formatRec->flags			= xfCanImport | xfCanOpen | xfIsMovie;
-			strcpy_s(formatRec->FormatName,        sizeof(formatRec->FormatName),        formatName);
-			strcpy_s(formatRec->FormatShortName,   sizeof(formatRec->FormatShortName),   shortName);
-			strcpy_s(formatRec->PlatformExtension, sizeof(formatRec->PlatformExtension), ext);
+			strcpy_s(formatRec->FormatName,      sizeof(formatRec->FormatName),      WEBMIERE_FORMAT_NAME_WEBM);
+			strcpy_s(formatRec->FormatShortName, sizeof(formatRec->FormatShortName), WEBMIERE_FORMAT_SHORT_WEBM);
+			static const char kWebmExt[] = "webm\0"; // includes double-NUL terminator
+			std::memcpy(formatRec->PlatformExtension, kWebmExt, sizeof(kWebmExt));
 			break;
 		}
 
 		case 1:
 		{
-			char ext[256] = "mkv";
+			std::memset(formatRec, 0, sizeof(*formatRec));
 			formatRec->filetype			= WEBMIERE_FILETYPE_MKV;
 			formatRec->canWriteTimecode	= kPrFalse;
+			formatRec->canWriteMetaData	= kPrFalse;
 			formatRec->flags			= xfCanImport | xfCanOpen | xfIsMovie;
-			strcpy_s(formatRec->FormatName,        sizeof(formatRec->FormatName),        formatName);
-			strcpy_s(formatRec->FormatShortName,   sizeof(formatRec->FormatShortName),   shortName);
-			strcpy_s(formatRec->PlatformExtension, sizeof(formatRec->PlatformExtension), ext);
+			strcpy_s(formatRec->FormatName,      sizeof(formatRec->FormatName),      WEBMIERE_FORMAT_NAME_MKV);
+			strcpy_s(formatRec->FormatShortName, sizeof(formatRec->FormatShortName), WEBMIERE_FORMAT_SHORT_MKV);
+			static const char kMkvExt[] = "mkv\0"; // includes double-NUL terminator
+			std::memcpy(formatRec->PlatformExtension, kMkvExt, sizeof(kMkvExt));
 			break;
 		}
 
@@ -1287,25 +1919,38 @@ SDKGetIndPixelFormat(
 
 
 	WebMiereHandleLock handleLock(stdParms, reinterpret_cast<ImporterLocalRecH>(pixelFormatRec->privatedata));
-	if (handleLock.IsValid() && handleLock.Get()->hasAlpha)
+	ImporterLocalRecP ldata = handleLock.IsValid() ? handleLock.Get() : NULL;
+	if (ldata != NULL && ldata->hasAlpha)
 	{
 		if (index != 0) return imBadFormatIndex;
 		pixelFormatRec->outPixelFormat = PrPixelFormat_BGRA_4444_8u;
 		return malNoError;
 	}
 
+	const bool canReturnYuv420p =
+		(ldata == NULL) ||
+		(!ldata->hasAlpha &&
+		 ldata->PPix2Suite != NULL &&
+		 WebMiereIsValidYuv420Size(ldata->width, ldata->height));
+
 	PrPixelFormat formats[3];
 	csSDK_size_t  count = 0;
 
 
 #if WEBMIERE_ENABLE_YUV420P_RETURN && WEBMIERE_PREFER_YUV420P_RETURN
-	AppendPixelFormatUnique(formats, &count, PrPixelFormat_YUV_420_MPEG4_FRAME_PICTURE_PLANAR_8u_709);
+	if (canReturnYuv420p)
+	{
+		AppendPixelFormatUnique(formats, &count, PrPixelFormat_YUV_420_MPEG4_FRAME_PICTURE_PLANAR_8u_709);
+	}
 #endif
 
 
 	AppendPixelFormatUnique(formats, &count, PrPixelFormat_BGRA_4444_8u);
 #if WEBMIERE_ENABLE_YUV420P_RETURN
-	AppendPixelFormatUnique(formats, &count, PrPixelFormat_YUV_420_MPEG4_FRAME_PICTURE_PLANAR_8u_709);
+	if (canReturnYuv420p)
+	{
+		AppendPixelFormatUnique(formats, &count, PrPixelFormat_YUV_420_MPEG4_FRAME_PICTURE_PLANAR_8u_709);
+	}
 #endif
 
 	if (index < count)
@@ -1430,38 +2075,11 @@ SDKGetInfo8(
 	}
 
 
-	ldata->BasicSuite = stdParms->piSuites->utilFuncs->getSPBasicSuite();
-	if (ldata->BasicSuite)
-	{
-		if (ldata->PPixCreatorSuite == NULL)
-		{
-			ldata->BasicSuite->AcquireSuite(
-				kPrSDKPPixCreatorSuite, kPrSDKPPixCreatorSuiteVersion,
-				(const void**)&ldata->PPixCreatorSuite);
-		}
-		if (ldata->PPixSuite == NULL)
-		{
-			ldata->BasicSuite->AcquireSuite(
-				kPrSDKPPixSuite, kPrSDKPPixSuiteVersion,
-				(const void**)&ldata->PPixSuite);
-		}
-		if (ldata->PPix2Suite == NULL)
-		{
-			ldata->BasicSuite->AcquireSuite(
-				kPrSDKPPix2Suite, kPrSDKPPix2SuiteVersion,
-				(const void**)&ldata->PPix2Suite);
-		}
-		if (ldata->TimeSuite == NULL)
-		{
-			ldata->BasicSuite->AcquireSuite(
-				kPrSDKTimeSuite, kPrSDKTimeSuiteVersion,
-				(const void**)&ldata->TimeSuite);
-		}
-	}
-	else
+	if (!WebMiereAcquireCoreSuites(stdParms, ldata))
 	{
 		if (freshAlloc)
 		{
+			WebMiereReleaseSuites(ldata);
 			WebMiereFreeLocks(ldataH);
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileInfo8->privatedata);
@@ -1469,29 +2087,18 @@ SDKGetInfo8(
 		return imOtherErr;
 	}
 
-
-	if (ldata->PPixCreatorSuite == NULL ||
-		ldata->PPixSuite == NULL ||
-		ldata->TimeSuite == NULL)
+	if (!WebMiereApplyProbeStreamMapping(ldata, probe, fileInfo8->streamIdx))
 	{
-		WebMiereReleaseSuites(ldata);
 		if (freshAlloc)
 		{
+			WebMiereReleaseSuites(ldata);
 			WebMiereFreeLocks(ldataH);
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileInfo8->privatedata);
 		}
-		return imOtherErr;
+		return imBadStreamIndex;
 	}
-
-
-	PrTime ticksPerSecond = 0;
-	ldata->TimeSuite->GetTicksPerSecond(&ticksPerSecond);
-
-	const int frScale  = probe.frameRateNum;
-	const int frSample = probe.frameRateDen;
-	PrTime frameRatePrTime = 0;
-	if (!WebMiereComputeFrameRatePrTime(ticksPerSecond, frScale, frSample, &frameRatePrTime))
+	if (!WebMiereEnsureFrameRatePrTime(ldata))
 	{
 		if (freshAlloc)
 		{
@@ -1503,18 +2110,17 @@ SDKGetInfo8(
 		return imBadFile;
 	}
 
-	if (!WebMiereApplyProbeStreamMapping(ldata, probe, fileInfo8->streamIdx))
+	if (fileInfo8->vidInfo.importerID != 0)
 	{
-		return imBadStreamIndex;
+		ldata->importerID = fileInfo8->vidInfo.importerID;
 	}
-	ldata->importerID = fileInfo8->vidInfo.importerID;
-	ldata->frameRatePrTime = frameRatePrTime;
+	WebMiereConfigureHostMemoryAccount(ldata, static_cast<csSDK_uint32>(ldata->importerID));
 
 
 	if (ldata->hasVideo)
 	{
 		fileInfo8->hasVideo					= kPrTrue;
-		fileInfo8->vidInfo.subType			= WEBMIERE_VIDEO_SUBTYPE_VP9;
+		fileInfo8->vidInfo.subType			= WebMiereVideoSubTypeForCodec(probe.videoCodec);
 		fileInfo8->vidInfo.imageWidth		= ldata->width;
 		fileInfo8->vidInfo.imageHeight		= ldata->height;
 		fileInfo8->vidInfo.depth			= 32;
@@ -1667,31 +2273,19 @@ SDKOpenFile8(
 		fileOpenRec8->fileinfo.fileref = imInvalidHandleValue;
 		return imBadFile;
 	}
-	if (freshAlloc)
+	DWORD desiredAccess = 0;
+	DWORD shareMode = FILE_SHARE_READ;
+	if (fileOpenRec8->inReadWrite == kPrOpenFileAccess_ReadOnly)
 	{
-		MediaProbeInfo probe;
-		std::string probeErr;
-		if (!ProbeMedia(fileOpenRec8->fileinfo.filepath, &probe, &probeErr) ||
-			!WebMiereApplyProbeStreamMapping(ldata, probe, fileOpenRec8->inStreamIdx))
-		{
-			WebMiereFreeLocks(ldataH);
-			handleLock.Unlock();
-			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
-			return imBadFile;
-		}
+		desiredAccess = GENERIC_READ;
+		shareMode = FILE_SHARE_READ | FILE_SHARE_WRITE;
 	}
-
-
-	HANDLE h = CreateFileW(
-		fileOpenRec8->fileinfo.filepath,
-		GENERIC_READ,
-		FILE_SHARE_READ,
-		NULL,
-		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL,
-		NULL);
-
-	if (h == imInvalidHandleValue)
+	else if (fileOpenRec8->inReadWrite == kPrOpenFileAccess_ReadWrite)
+	{
+		desiredAccess = GENERIC_READ | GENERIC_WRITE;
+		shareMode = FILE_SHARE_READ;
+	}
+	else
 	{
 		if (freshAlloc)
 		{
@@ -1700,7 +2294,33 @@ SDKOpenFile8(
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
 		}
 		*fileRef = imInvalidHandleValue;
-		return imBadFile;
+		fileOpenRec8->fileinfo.fileref = imInvalidHandleValue;
+		return imFileOpenFailed;
+	}
+
+	HANDLE h = CreateFileW(
+		fileOpenRec8->fileinfo.filepath,
+		desiredAccess,
+		shareMode,
+		NULL,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL,
+		NULL);
+
+	if (h == imInvalidHandleValue)
+	{
+		const DWORD openErr = GetLastError();
+		if (freshAlloc)
+		{
+			WebMiereFreeLocks(ldataH);
+			handleLock.Unlock();
+			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+		}
+		*fileRef = imInvalidHandleValue;
+		fileOpenRec8->fileinfo.fileref = imInvalidHandleValue;
+		return (openErr == ERROR_SHARING_VIOLATION || openErr == ERROR_LOCK_VIOLATION)
+			? imFileShareViolation
+			: imFileOpenFailed;
 	}
 
 	ldata->fileRef					= h;
@@ -1708,6 +2328,62 @@ SDKOpenFile8(
 	fileOpenRec8->fileinfo.fileref	= h;
 	fileOpenRec8->fileinfo.filetype	= WebMiereFiletypeForPath(fileOpenRec8->fileinfo.filepath);
 	fileOpenRec8->outExtraMemoryUsage = 0;
+
+	if (freshAlloc)
+	{
+		MediaProbeInfo probe;
+		std::string probeErr;
+		if (!ProbeMedia(fileOpenRec8->fileinfo.filepath, &probe, &probeErr) ||
+			!WebMiereApplyProbeStreamMapping(ldata, probe, fileOpenRec8->inStreamIdx))
+		{
+			ReleaseOpenResources(ldata, fileRef);
+			ldata->fileRef					= imInvalidHandleValue;
+			*fileRef						= imInvalidHandleValue;
+			fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+			WebMiereFreeLocks(ldataH);
+			handleLock.Unlock();
+			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+			return imBadFile;
+		}
+	}
+
+	if (fileOpenRec8->inImporterID != 0)
+	{
+		ldata->importerID = fileOpenRec8->inImporterID;
+	}
+	if (!WebMiereAcquireCoreSuites(stdParms, ldata))
+	{
+		ReleaseOpenResources(ldata, fileRef);
+		ldata->fileRef					= imInvalidHandleValue;
+		*fileRef						= imInvalidHandleValue;
+		fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+		fileOpenRec8->outExtraMemoryUsage = 0;
+		if (freshAlloc)
+		{
+			WebMiereReleaseSuites(ldata);
+			WebMiereFreeLocks(ldataH);
+			handleLock.Unlock();
+			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+		}
+		return imOtherErr;
+	}
+	if (ldata->frameRatePrTime <= 0 && !WebMiereEnsureFrameRatePrTime(ldata))
+	{
+		ReleaseOpenResources(ldata, fileRef);
+		ldata->fileRef					= imInvalidHandleValue;
+		*fileRef						= imInvalidHandleValue;
+		fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+		fileOpenRec8->outExtraMemoryUsage = 0;
+		if (freshAlloc)
+		{
+			WebMiereReleaseSuites(ldata);
+			WebMiereFreeLocks(ldataH);
+			handleLock.Unlock();
+			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+		}
+		return imBadFile;
+	}
+	WebMiereConfigureHostMemoryAccount(ldata, static_cast<csSDK_uint32>(ldata->importerID));
 
 
 	VideoDecoder *openedDecoder = NULL;
@@ -1721,8 +2397,10 @@ SDKOpenFile8(
 		ldata->fileRef					= imInvalidHandleValue;
 		*fileRef						= imInvalidHandleValue;
 		fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+		fileOpenRec8->outExtraMemoryUsage = 0;
 		if (freshAlloc)
 		{
+			WebMiereReleaseSuites(ldata);
 			WebMiereFreeLocks(ldataH);
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
@@ -1735,7 +2413,6 @@ SDKOpenFile8(
 		ldata->width  = openedDecoder->Width();
 		ldata->height = openedDecoder->Height();
 	}
-	fileOpenRec8->outExtraMemoryUsage = 0;
 
 
 	if (ldata->hasAudio && EnsureAudioDecoder(ldataH) == NULL)
@@ -1744,8 +2421,10 @@ SDKOpenFile8(
 		ldata->fileRef					= imInvalidHandleValue;
 		*fileRef						= imInvalidHandleValue;
 		fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+		fileOpenRec8->outExtraMemoryUsage = 0;
 		if (freshAlloc)
 		{
+			WebMiereReleaseSuites(ldata);
 			WebMiereFreeLocks(ldataH);
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
@@ -1755,11 +2434,15 @@ SDKOpenFile8(
 
 	const csSDK_int32 maxOpenFileCount =
 		1 +
-		(ldata->hasVideo ? 1 : 0) +
+		(ldata->hasVideo ? 2 : 0) +
 		(ldata->hasAudio ? 2 : 0);
+	const csSDK_uint32 effectiveImporterID =
+		(fileOpenRec8->inImporterID != 0)
+			? static_cast<csSDK_uint32>(fileOpenRec8->inImporterID)
+			: static_cast<csSDK_uint32>(ldata->importerID);
 	if (!WebMiereSetImporterStreamFileCount(
 			stdParms,
-			static_cast<csSDK_uint32>(fileOpenRec8->inImporterID),
+			effectiveImporterID,
 			fileOpenRec8->inStreamIdx,
 			maxOpenFileCount))
 	{
@@ -1767,14 +2450,27 @@ SDKOpenFile8(
 		ldata->fileRef					= imInvalidHandleValue;
 		*fileRef						= imInvalidHandleValue;
 		fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
+		fileOpenRec8->outExtraMemoryUsage = 0;
 		if (freshAlloc)
 		{
+			WebMiereReleaseSuites(ldata);
 			WebMiereFreeLocks(ldataH);
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
 		}
 		return imOtherErr;
 	}
+
+	csSDK_size_t extraMemoryUsage = 0;
+	if (ldata->hasVideo && openedDecoder != NULL)
+	{
+		extraMemoryUsage += openedDecoder->EstimateOpenHostMemoryBytes();
+	}
+	if (ldata->hasAudio && ldata->audioDecoder != NULL)
+	{
+		extraMemoryUsage += ldata->audioDecoder->EstimateOpenHostMemoryBytes();
+	}
+	fileOpenRec8->outExtraMemoryUsage = extraMemoryUsage;
 
 	return result;
 }
@@ -1833,35 +2529,84 @@ SDKPreferredFrameSize(
 	imStdParms				*stdParms,
 	imPreferredFrameSizeRec	*preferredFrameSizeRec)
 {
-	prMALError			result	= malNoError;
-
 	if (!WebMiereHasMemoryFuncs(stdParms) || preferredFrameSizeRec == NULL)
 	{
 		return imOtherErr;
 	}
+	preferredFrameSizeRec->outWidth  = 0;
+	preferredFrameSizeRec->outHeight = 0;
+
 	ImporterLocalRecH	ldataH	= reinterpret_cast<ImporterLocalRecH>(preferredFrameSizeRec->inPrivateData);
 
 	WebMiereHandleLock handleLock(stdParms, ldataH);
 	ImporterLocalRecP ldata = handleLock.Get();
-	if (ldata == NULL)
+	if (ldata == NULL || !ldata->hasVideo || !WebMiereIsValidVideoSize(ldata->width, ldata->height))
 	{
 		return imOtherErr;
 	}
 
-	switch (preferredFrameSizeRec->inIndex)
-	{
-		case 0:
-			preferredFrameSizeRec->outWidth  = ldata->width;
-			preferredFrameSizeRec->outHeight = ldata->height;
-			result = malNoError;
-			break;
+	const PrPixelFormat reqFmt = preferredFrameSizeRec->inPixelFormat;
+	const bool isBgra = (reqFmt == 0 || reqFmt == PrPixelFormat_BGRA_4444_8u);
+#if WEBMIERE_ENABLE_YUV420P_RETURN
+	const bool isYuv = (reqFmt == PrPixelFormat_YUV_420_MPEG4_FRAME_PICTURE_PLANAR_8u_709);
+#else
+	const bool isYuv = false;
+#endif
 
-		default:
-			result = imOtherErr;
-			break;
+	if (isYuv)
+	{
+		if (ldata->hasAlpha ||
+			ldata->PPix2Suite == NULL ||
+			!WebMiereIsValidYuv420Size(ldata->width, ldata->height))
+		{
+			return imOtherErr;
+		}
+	}
+	else if (!isBgra)
+	{
+		return imOtherErr;
 	}
 
-	return result;
+	struct PreferredSize { csSDK_int32 w; csSDK_int32 h; };
+	PreferredSize sizes[8] = {};
+	csSDK_int32 count = 0;
+	sizes[count++] = { ldata->width, ldata->height };
+
+	// GPU downscaling (ResizeAlpha709 CUDA kernel) accelerates BGRA VP9 alpha clips
+	// when source dimensions are valid NV12/4:2:0 sizes.
+	if (isBgra && ldata->hasAlpha && WebMiereIsValidYuv420Size(ldata->width, ldata->height))
+	{
+		static const csSDK_int32 kDivisors[] = { 2, 3, 4, 8, 16 };
+		constexpr csSDK_int32 kMinPreferredWidth  = 64;
+		constexpr csSDK_int32 kMinPreferredHeight = 36;
+		constexpr csSDK_int32 kMaxGpuReduction    = 32;
+		for (csSDK_int32 div : kDivisors)
+		{
+			if ((ldata->width % div) != 0 || (ldata->height % div) != 0)
+			{
+				continue;
+			}
+			const csSDK_int32 w = ldata->width / div;
+			const csSDK_int32 h = ldata->height / div;
+			if (w < kMinPreferredWidth || h < kMinPreferredHeight ||
+				!WebMiereIsValidVideoSize(w, h) ||
+				ldata->width > kMaxGpuReduction * w ||
+				ldata->height > kMaxGpuReduction * h)
+			{
+				continue;
+			}
+			sizes[count++] = { w, h };
+		}
+	}
+
+	if (preferredFrameSizeRec->inIndex < 0 || preferredFrameSizeRec->inIndex >= count)
+	{
+		return imOtherErr;
+	}
+
+	preferredFrameSizeRec->outWidth  = sizes[preferredFrameSizeRec->inIndex].w;
+	preferredFrameSizeRec->outHeight = sizes[preferredFrameSizeRec->inIndex].h;
+	return (preferredFrameSizeRec->inIndex + 1 < count) ? imIterateFrameSizes : malNoError;
 }
 
 
@@ -1878,6 +2623,7 @@ SDKGetSourceVideo(
 	}
 	ImporterLocalRecH	ldataH	= reinterpret_cast<ImporterLocalRecH>(sourceVideoRec->inPrivateData);
 
+	WebMiereHostMemorySyncGuard memSync;
 	WebMiereHandleLock handleLock(stdParms, ldataH);
 	ImporterLocalRecP ldata = handleLock.Get();
 	if (ldata == NULL)
@@ -1892,6 +2638,7 @@ SDKGetSourceVideo(
 	{
 		return imMemErr;
 	}
+	memSync.Attach(ldata);
 
 	WebMiereScopedLock lock(WebMiereVideoLock(ldata));
 
@@ -1925,17 +2672,25 @@ SDKGetSourceVideo(
 #if WEBMIERE_ENABLE_YUV420P_RETURN
 	if (outFmt.kind == WEBMIERE_OUTPUT_YUV420P8)
 	{
+		prMALError yuvResult = imOtherErr;
 		bool attemptedYuv = false;
 		if (decoder != NULL && ppix2Available)
 		{
 			attemptedYuv = true;
-			if (TryGetSourceVideoYUV420P(ldata, sourceVideoRec, outFmt, decoder, theFrame))
+			yuvResult = TryGetSourceVideoYUV420P(ldata, sourceVideoRec, outFmt, decoder, theFrame);
+			if (yuvResult == malNoError)
 			{
 				return malNoError;
 			}
-			if (decoder->HadReadError())
+			if (yuvResult == imFileReadFailed || decoder->HadReadError())
 			{
+				DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
 				return imFileReadFailed;
+			}
+			if (yuvResult == imDecompressionError || decoder->HadDecodeError())
+			{
+				DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
+				return imDecompressionError;
 			}
 		}
 		if (attemptedYuv)
@@ -1945,9 +2700,9 @@ SDKGetSourceVideo(
 		if (!SelectBgraFallbackFormat(sourceVideoRec->inFrameFormats, sourceVideoRec->inNumFrameFormats,
 									  ppixAvailable, ldata->width, ldata->height, &outFmt))
 		{
-			return imOtherErr;
+			return (yuvResult != malNoError) ? yuvResult : imOtherErr;
 		}
-			}
+	}
 #endif
 
 
@@ -2147,6 +2902,7 @@ SDKResetSequentialAudio(
 
 	ImporterLocalRecH ldataH = reinterpret_cast<ImporterLocalRecH>(audioRec7->privateData);
 
+	WebMiereHostMemorySyncGuard memSync;
 	WebMiereHandleLock handleLock(stdParms, ldataH);
 	ImporterLocalRecP ldata = handleLock.Get();
 	if (ldata == NULL)
@@ -2161,12 +2917,14 @@ SDKResetSequentialAudio(
 	{
 		return imMemErr;
 	}
+	memSync.Attach(ldata);
 
 	WebMiereScopedLock lock(WebMiereAudioLock(ldata));
 	if (ldata->sequentialAudioDecoder != NULL)
 	{
 		delete ldata->sequentialAudioDecoder;
 		ldata->sequentialAudioDecoder = NULL;
+		WebMiereReleaseSequentialAudioHostMemory(ldata);
 	}
 	ldata->savedSequentialAudioPosition = (audioRec7->position >= 0) ? audioRec7->position : 0;
 
@@ -2189,6 +2947,7 @@ SDKGetSequentialAudio(
 
 	ImporterLocalRecH ldataH = reinterpret_cast<ImporterLocalRecH>(audioRec7->privateData);
 
+	WebMiereHostMemorySyncGuard memSync;
 	WebMiereHandleLock handleLock(stdParms, ldataH);
 	ImporterLocalRecP ldata = handleLock.Get();
 	if (ldata == NULL)
@@ -2203,6 +2962,7 @@ SDKGetSequentialAudio(
 	{
 		return imMemErr;
 	}
+	memSync.Attach(ldata);
 
 	WebMiereScopedLock lock(WebMiereAudioLock(ldata));
 	AudioDecoder *ad = EnsureSequentialAudioDecoder(ldataH);
@@ -2229,7 +2989,8 @@ EnsureDecoder(ImporterLocalRecH ldataH)
 		try
 		{
 			std::unique_ptr<VideoDecoder> dec(new VideoDecoder());
-			if (!dec->Open((*ldataH)->filePath))
+			dec->SetHostMemoryTracker(WebMiereHostMemoryTracker(*ldataH));
+			if (!dec->Open((*ldataH)->filePath, (*ldataH)->numFrames))
 			{
 				return NULL;
 			}
@@ -2303,7 +3064,17 @@ EnsureSequentialAudioDecoder(ImporterLocalRecH ldataH)
 			{
 				return NULL;
 			}
+			const size_t openBytes = ad->EstimateOpenHostMemoryBytes();
 			(*ldataH)->sequentialAudioDecoder = ad.release();
+			if (openBytes > 0 && (*ldataH)->locks != NULL)
+			{
+				auto *account = &reinterpret_cast<WebMiereInstanceLocks*>((*ldataH)->locks)->hostMemory;
+				{
+					std::lock_guard<std::mutex> memLock(account->mutex);
+					account->sequentialAudioHostBytes = openBytes;
+				}
+				WebMiereAdjustHostMemory(account, static_cast<int64_t>(openBytes));
+			}
 		}
 		catch (...)
 		{
@@ -2526,15 +3297,17 @@ CreateOutputPPix(
 	prRect theRect;
 	prSetRect(&theRect, 0, 0, fmt.width, fmt.height);
 
-	prMALError result = ldata->PPixCreatorSuite->CreatePPix(
+	const prSuiteError createErr = ldata->PPixCreatorSuite->CreatePPix(
 		outFrame,
 		PrPPixBufferAccess_ReadWrite,
 		fmt.prFormat,
 		&theRect);
-	if (result != malNoError)
+	if (createErr != suiteError_NoError || *outFrame == NULL)
 	{
 		*outFrame = NULL;
-		return result;
+		return (createErr != suiteError_NoError)
+			? MapSuiteErrorToImporterError(createErr)
+			: imOtherErr;
 	}
 
 
@@ -2554,6 +3327,14 @@ CreateOutputPPix(
 			*outBuffer   = NULL;
 			*outRowBytes = 0;
 			DisposeOutputPPix(ldata, outFrame);
+			if (gp != suiteError_NoError)
+			{
+				return MapSuiteErrorToImporterError(gp);
+			}
+			if (gr != suiteError_NoError)
+			{
+				return MapSuiteErrorToImporterError(gr);
+			}
 			return imOtherErr;
 		}
 	}
@@ -2574,7 +3355,7 @@ DisposeOutputPPix(ImporterLocalRecP ldata, PPixHand *outFrame)
 #if WEBMIERE_ENABLE_YUV420P_RETURN
 
 
-static bool
+static prMALError
 TryGetSourceVideoYUV420P(
 	ImporterLocalRecP		ldata,
 	imSourceVideoRec		*sourceVideoRec,
@@ -2584,13 +3365,13 @@ TryGetSourceVideoYUV420P(
 {
 	if (ldata->PPix2Suite == NULL)
 	{
-		return false;
+		return imOtherErr;
 	}
 
 	prMALError cr = CreateOutputPPix(ldata, sourceVideoRec->outFrame, outFmt, NULL, NULL);
 	if (cr != malNoError)
 	{
-				return false;
+		return cr;
 	}
 
 	try
@@ -2603,7 +3384,9 @@ TryGetSourceVideoYUV420P(
 		if (pe != suiteError_NoError || yP == NULL || uP == NULL || vP == NULL)
 		{
 			DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
-			return false;
+			return (pe != suiteError_NoError)
+				? MapSuiteErrorToImporterError(pe)
+				: imOtherErr;
 		}
 
 		const int yRBs = static_cast<int>(static_cast<csSDK_int32>(yRB));
@@ -2621,15 +3404,43 @@ TryGetSourceVideoYUV420P(
 			w, h);
 		if (!ok)
 		{
+			const bool readFailed = decoder->HadReadError();
+			const bool decodeFailed = decoder->HadDecodeError();
 			DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
-			return false;
+			if (readFailed)
+			{
+				return imFileReadFailed;
+			}
+			return decodeFailed ? imDecompressionError : imOtherErr;
 		}
-		return true;
+		return malNoError;
+	}
+	catch (const std::bad_alloc&)
+	{
+		DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
+		return imMemErr;
 	}
 	catch (...)
 	{
 		DisposeOutputPPix(ldata, sourceVideoRec->outFrame);
-		return false;
+		return imOtherErr;
 	}
+}
+#endif
+
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+// Read-only per-open diagnostics for the SDK benchmark host.
+extern "C" __declspec(dllexport) bool WebMiereReadCacheStats(imStdParms* parms, void* privateData,
+                                                             CacheStats* out, size_t size)
+{
+    if (!out || (size != sizeof(CacheStats) && size != kCacheStatsV1Size) || !privateData || !WebMiereHasMemoryFuncs(parms)) return false;
+    WebMiereHandleLock handle(parms, reinterpret_cast<ImporterLocalRecH>(privateData));
+    auto* local = handle.Get();
+    if (!local || !local->locks) return false;
+    WebMiereScopedLock lock(WebMiereVideoLock(local));
+    if (!local->decoder) return false;
+    const CacheStats stats = local->decoder->cacheStats();
+    std::memcpy(out, &stats, size);
+    return true;
 }
 #endif

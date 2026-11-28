@@ -20,6 +20,8 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <algorithm>
+#include <utility>
 
 
 #ifndef WEBMIERE_ENABLE_NPP
@@ -204,6 +206,31 @@ static bool IsHwPixFmt(int fmt)
 {
 	const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(fmt));
 	return (d != nullptr) && ((d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0);
+}
+
+
+static size_t FrameHostBufferBytes(const AVFrame *f) noexcept
+{
+	if (f == nullptr || f->format == AV_PIX_FMT_CUDA || IsHwPixFmt(f->format))
+	{
+		return 0;
+	}
+	size_t total = 0;
+	for (int i = 0; i < AV_NUM_DATA_POINTERS; ++i)
+	{
+		if (f->buf[i] != nullptr)
+		{
+			total += f->buf[i]->size;
+		}
+	}
+	for (int i = 0; i < f->nb_extended_buf; ++i)
+	{
+		if (f->extended_buf != nullptr && f->extended_buf[i] != nullptr)
+		{
+			total += f->extended_buf[i]->size;
+		}
+	}
+	return total;
 }
 
 
@@ -455,7 +482,22 @@ VideoDecoder::~VideoDecoder()
 
 void VideoDecoder::Close()
 {
+    discardEditingCache(); // cancel and join before releasing the codec and CUDA device
+    mObservedKeys.clear();
+    mIrregularTimeline = false;
+    mLastRequest = -1;
+    mLinearRun = 3;
+    mDeltas = {};
+    mPrediction = {};
+    mLandingCount = mLandingSlot = 0;
+    mDistantRequest = false;
+
 	ReleaseCudaBuffers();
+	if (mTrackedPinnedBytes > 0)
+	{
+		mHostMemory.sub(mTrackedPinnedBytes);
+		mTrackedPinnedBytes = 0;
+	}
 	mAlphaResizeUnavailableCtx = nullptr;
 
 #if WEBMIERE_ENABLE_NPP
@@ -516,12 +558,21 @@ void VideoDecoder::Close()
 		avformat_close_input(&mFmt);
 	}
 
+	UpdateScratchHostBytes();
+	if (mDynamicOpenDeltaBytes > 0)
+	{
+		mHostMemory.sub(mDynamicOpenDeltaBytes);
+		mDynamicOpenDeltaBytes = 0;
+	}
+
 	mVideoStream			= -1;
 	mCurrentFrame			= -1;
 	mHasFrame				= false;
 	mEofDrained				= false;
 	mLastReadError			= 0;
 	mFlushSent				= false;
+	mDecodeError			= false;
+	mAlphaDecodeError		= false;
 	mUseHw					= false;
 	mHwActive				= false;
 	mFallbackReason			= nullptr;
@@ -533,8 +584,9 @@ void VideoDecoder::Close()
 }
 
 
-bool VideoDecoder::Open(const prUTF16Char *path)
+bool VideoDecoder::Open(const prUTF16Char *path, int64_t frameCount)
 {
+	mFrameCount = frameCount;
 	mPathUtf8 = Utf16ToUtf8(path);
 #if WEBMIERE_ENABLE_NPP
 	mCudaSyncMode = static_cast<int>(ReadCudaSyncModeFromEnv());
@@ -545,18 +597,88 @@ bool VideoDecoder::Open(const prUTF16Char *path)
 	{
 		mDisableHw = true;
 	}
-	return OpenInternal(!mDisableHw);
+	if (!OpenInternal(!mDisableHw))
+	{
+		return false;
+	}
+	mBaselineOpenHostBytes = EstimateOpenHostMemoryBytes();
+	mDynamicOpenDeltaBytes = 0;
+	return true;
+}
+
+
+size_t VideoDecoder::EstimateOpenHostMemoryBytes() const noexcept
+{
+	if (!mOpened)
+	{
+		return 0;
+	}
+
+	// Host-side demuxer/index + AVIO read buffer (never includes GPU VRAM).
+	size_t bytes = 512 * 1024;
+	if (mFmt != nullptr && mVideoStream >= 0 &&
+		static_cast<unsigned int>(mVideoStream) < mFmt->nb_streams)
+	{
+		const int indexEntries = avformat_index_get_entries_count(mFmt->streams[mVideoStream]);
+		if (indexEntries > 0)
+		{
+			bytes += static_cast<size_t>(indexEntries) * 32;
+		}
+	}
+
+	// Separate host RAM from GPU-only NVDEC/VRAM surfaces.
+	const size_t codecCount = (mAlphaCodec != nullptr) ? 2 : 1;
+	const size_t frameYuvBytes =
+		WebMiereIsValidVideoSize(mWidth, mHeight)
+			? (static_cast<size_t>(mWidth) * static_cast<size_t>(mHeight) * 3 / 2)
+			: 0;
+	if (mUseHw)
+	{
+		const size_t perCodecHost = std::max<size_t>(2 * 1024 * 1024, frameYuvBytes / 2);
+		bytes += codecCount * perCodecHost;
+	}
+	else
+	{
+		const size_t perCodecHost = 2 * 1024 * 1024 + 8 * frameYuvBytes;
+		bytes += codecCount * perCodecHost;
+	}
+	return bytes;
+}
+
+
+void VideoDecoder::UpdateScratchHostBytes() noexcept
+{
+	const size_t total =
+		FrameHostBufferBytes(mColorScratch) +
+		FrameHostBufferBytes(mSwFrame) +
+		FrameHostBufferBytes(mAlphaSwFrame);
+	const int64_t diff = static_cast<int64_t>(total) - static_cast<int64_t>(mTrackedScratchHostBytes);
+	if (diff != 0)
+	{
+		mTrackedScratchHostBytes = total;
+		mHostMemory.delta(diff);
+	}
 }
 
 
 bool VideoDecoder::ReopenCpu()
 {
 	mDisableHw = true;
-		return OpenInternal(false);
+	if (!OpenInternal(false))
+	{
+		return false;
+	}
+	const size_t newOpenBytes = EstimateOpenHostMemoryBytes();
+	if (newOpenBytes > mBaselineOpenHostBytes)
+	{
+		mDynamicOpenDeltaBytes = newOpenBytes - mBaselineOpenHostBytes;
+		mHostMemory.add(mDynamicOpenDeltaBytes);
+	}
+	return true;
 }
 
 
-bool VideoDecoder::OpenInternal(bool allowHw)
+bool VideoDecoder::OpenInternal(bool allowHw, AVBufferRef* sharedDevice)
 {
 	Close();
 
@@ -645,9 +767,9 @@ bool VideoDecoder::OpenInternal(bool allowHw)
 	bool wantHw = allowHw && !mDisableHw && !mCudaCleanupFailed;
 	if (wantHw)
 	{
-		AVBufferRef *hwRaw = nullptr;
-		int hr = av_hwdevice_ctx_create(&hwRaw, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
-		if (hr < 0)
+		AVBufferRef *hwRaw = sharedDevice ? av_buffer_ref(sharedDevice) : nullptr;
+        if (!sharedDevice) av_hwdevice_ctx_create(&hwRaw, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
+        if (!hwRaw)
 		{
 			wantHw = false;
 		}
@@ -760,6 +882,8 @@ bool VideoDecoder::OpenInternal(bool allowHw)
 	mEofDrained				= false;
 	mLastReadError			= 0;
 	mFlushSent				= false;
+	mDecodeError			= false;
+	mAlphaDecodeError		= false;
 	mOpened					= true;
 
 	return true;
@@ -819,6 +943,10 @@ bool VideoDecoder::SeekBeforeFrame(int64_t targetFrame)
 
 	for (int attempt = 0; attempt < kMaxAttempts; attempt++)
 	{
+		if (cancelled()) return false;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+		++mStats.seeks;
+#endif
 		int64_t seekFrame = targetFrame - backoff;
 		if (seekFrame < 0)
 		{
@@ -850,6 +978,7 @@ bool VideoDecoder::SeekBeforeFrame(int64_t targetFrame)
 		mCurrentFrame	= -1;
 		mEofDrained		= false;
 		mLastReadError = 0;
+		mDecodeError = false;
 		mAlphaDecodeError = false;
 		mFlushSent		= false;
 
@@ -910,12 +1039,14 @@ int VideoDecoder::ReadAlphaFramePair()
 			{
 				return AVERROR_INVALIDDATA;
 			}
+			const int64_t previous = mHasFrame ? mCurrentFrame : -1;
 			mCurrentFrame = FrameIndexOf(mReceiveFrame);
 			av_frame_unref(mFrame);
 			av_frame_move_ref(mFrame, mReceiveFrame);
 			av_frame_unref(mAlphaFrame);
 			av_frame_move_ref(mAlphaFrame, mAlphaReceive);
 			mHasFrame = true;
+			observeFrame(previous);
 			return 0;
 		}
 		if (color != AVERROR(EAGAIN)) return color;
@@ -978,6 +1109,7 @@ bool VideoDecoder::DecodeNext()
 		int ret = avcodec_receive_frame(mCodecCtx, mReceiveFrame);
 		if (ret == 0)
 		{
+			const int64_t previous = mHasFrame ? mCurrentFrame : -1;
 			const int64_t decodedFrame = FrameIndexOf(mReceiveFrame);
 
 			av_frame_unref(mFrame);
@@ -985,6 +1117,7 @@ bool VideoDecoder::DecodeNext()
 
 			mCurrentFrame = decodedFrame;
 			mHasFrame = true;
+			observeFrame(previous);
 			return true;
 		}
 		if (ret == AVERROR_EOF)
@@ -994,6 +1127,7 @@ bool VideoDecoder::DecodeNext()
 		}
 		if (ret != AVERROR(EAGAIN))
 		{
+			mDecodeError = true;
 			return false;
 		}
 
@@ -1004,6 +1138,11 @@ bool VideoDecoder::DecodeNext()
 			{
 				av_packet_unref(mPendingPacket);
 				mHasPendingPacket = false;
+				if (sret < 0 && sret != AVERROR_EOF)
+				{
+					mDecodeError = true;
+					return false;
+				}
 			}
 			continue;
 		}
@@ -1015,6 +1154,11 @@ bool VideoDecoder::DecodeNext()
 		}
 
 		int rd = av_read_frame(mFmt, mPacket);
+		if (rd == AVERROR_EOF && mFmt && mFmt->pb &&
+			mFmt->pb->error < 0 && mFmt->pb->error != AVERROR_EOF)
+		{
+			rd = mFmt->pb->error;
+		}
 		if (rd == AVERROR_EOF)
 		{
 			const int sret = avcodec_send_packet(mCodecCtx, nullptr);
@@ -1024,6 +1168,7 @@ bool VideoDecoder::DecodeNext()
 			}
 			else if (sret != AVERROR(EAGAIN))
 			{
+				mDecodeError = true;
 				return false;
 			}
 			continue;
@@ -1042,6 +1187,12 @@ bool VideoDecoder::DecodeNext()
 				mHasPendingPacket = true;
 				continue;
 			}
+			if (sret < 0 && sret != AVERROR_EOF)
+			{
+				av_packet_unref(mPacket);
+				mDecodeError = true;
+				return false;
+			}
 		}
 		av_packet_unref(mPacket);
 	}
@@ -1052,123 +1203,310 @@ bool VideoDecoder::DecodeFrameToBGRA(int64_t targetFrame,
 									 uint8_t *dstBGRA, int dstRowBytes,
 									 int dstWidth, int dstHeight)
 {
-	std::lock_guard<std::mutex> lock(mMutex);
-	mLastReadError = 0;
-	mAlphaDecodeError = false;
-
-	if (!mOpened || dstBGRA == nullptr)
-	{
-		return false;
-	}
-	if (targetFrame < 0)
-	{
-		targetFrame = 0;
-	}
-
-	if (DecodeToTargetAndConvert(targetFrame, dstBGRA, dstRowBytes, dstWidth, dstHeight))
-	{
-		return true;
-	}
-
-
-	if (mUseHw && mFallbackReason != nullptr)
-	{
-				if (ReopenCpu())
-		{
-			return DecodeToTargetAndConvert(targetFrame, dstBGRA, dstRowBytes, dstWidth, dstHeight);
-		}
-			}
-	return false;
+    return renderRequest({targetFrame, dstWidth, dstHeight, false}, {{dstBGRA}, {dstRowBytes}});
 }
 
-
-bool VideoDecoder::DecodeToTargetAndConvert(int64_t targetFrame, uint8_t *dst, int rowBytes, int w, int h)
+static WebMiereDecodedFrameView surfaceView(const AVFrame* frame)
 {
-	WebMiereDecodedFrameView view;
-	if (!DecodeFrameToSurface(targetFrame, &view))
-	{
-		return false;
-	}
-	return ConvertSurfaceToBGRA(view, dst, rowBytes, w, h);
+    WebMiereDecodedFrameView view{frame, frame->width, frame->height, frame->format, frame->format == AV_PIX_FMT_CUDA};
+    for (int i = 0; i < 4; ++i) {
+        view.data[i] = frame->data[i];
+        view.linesize[i] = frame->linesize[i];
+    }
+    return view;
 }
 
-
-bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFrameView *outView)
+void VideoDecoder::observeFrame(int64_t previous)
 {
-	mFallbackReason = nullptr;
-
-	if (outView == nullptr)
-	{
-		return false;
-	}
-
-	if (!(mHasFrame && mCurrentFrame == targetFrame))
-	{
-
-
-		const bool needSeek =
-			(!mHasFrame) ||
-			(targetFrame < mCurrentFrame) ||
-			(targetFrame - mCurrentFrame > mShortSeekThreshold);
-
-		if (needSeek)
-		{
-						if (!SeekBeforeFrame(targetFrame))
-			{
-								return false;
-			}
-		}
-
-		while (!mHasFrame || mCurrentFrame < targetFrame)
-		{
-			if (!DecodeNext())
-			{
-								break;
-			}
-		}
-
-
-		if (!mHasFrame)
-		{
-			return false;
-		}
-
-		if (mCurrentFrame < targetFrame)
-		{
-			const bool holdLastFrame =
-				mEofDrained &&
-				targetFrame == mCurrentFrame + 1;
-
-			if (!holdLastFrame)
-			{
-				return false;
-			}
-		}
-	}
-
-
-	if (!ValidateDecodedFrameForView(mFrame))
-	{
-				return false;
-	}
-
-
-	outView->frame         = mFrame;
-	outView->width         = mFrame->width;
-	outView->height        = mFrame->height;
-	outView->avPixelFormat = mFrame->format;
-	outView->isCuda        = (mFrame->format == AV_PIX_FMT_CUDA);
-	for (int i = 0; i < 4; i++)
-	{
-		outView->data[i]     = mFrame->data[i];
-		outView->linesize[i] = mFrame->linesize[i];
-	}
-	return true;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+    ++mStats.decoded;
+#endif
+    if (mIrregularTimeline) return;
+    if (mFrame->best_effort_timestamp == AV_NOPTS_VALUE ||
+        (previous >= 0 && mCurrentFrame - previous != 1) ||
+        mFrame->width != mWidth || mFrame->height != mHeight) {
+        mIrregularTimeline = true;
+        discardEditingCache();
+        return;
+    }
+    if ((mFrame->flags & AV_FRAME_FLAG_KEY) && mFrame->best_effort_timestamp != AV_NOPTS_VALUE &&
+        mObservedKeys.size() < 1024) {
+        try { mObservedKeys.insert(mCurrentFrame); } catch (const std::bad_alloc&) {}
+    }
 }
 
+int64_t VideoDecoder::previousKey(int64_t target) const
+{
+    const AVRational tb{mTimeBaseNum, mTimeBaseDen}, frameTime{mFrameRateDen, mFrameRateNum};
+    int64_t best = -1;
+    auto it = mObservedKeys.upper_bound(target);
+    if (it != mObservedKeys.begin()) best = *std::prev(it);
+    const int64_t ts = av_rescale_q(target, frameTime, tb) + mVideoStartTime;
+    const AVIndexEntry* e = avformat_index_get_entry_from_timestamp(mFmt->streams[mVideoStream], ts, AVSEEK_FLAG_BACKWARD);
+    if (e && (e->flags & AVINDEX_KEYFRAME) && e->timestamp >= mVideoStartTime) {
+        int64_t index = av_rescale_q(e->timestamp - mVideoStartTime, tb, frameTime);
+        if (index <= target) best = std::max(best, index);
+    }
+    return best;
+}
+
+void VideoDecoder::retainCurrent(bool coldGop)
+{
+#if WEBMIERE_ENABLE_NPP
+    Nv12History* history = mEditing && mLinearRun < 3 ? &mEditing->surfaces : mWorkerTrail;
+    if (!history || mIrregularTimeline || !mHasFrame || mFrame->best_effort_timestamp == AV_NOPTS_VALUE ||
+        (mCodecCtx->hwaccel_flags & AV_HWACCEL_FLAG_UNSAFE_OUTPUT)) return;
+    AVCUDADeviceContext *device = nullptr, *maskDevice = nullptr;
+    if (!ValidateCudaNV12Frame(mFrame, nullptr, &device)) return;
+    if (mAlphaCodec && (!ValidateCudaNV12Frame(mAlphaFrame, nullptr, &maskDevice) ||
+        device != maskDevice || mFrame->pts != mAlphaFrame->pts)) return;
+    try { history->save(mCurrentFrame, mFrame, mAlphaFrame, device, coldGop); }
+    catch (const std::bad_alloc&) {} // optional retention never fails a decoded frame
+#endif
+}
+
+bool VideoDecoder::firstVisitToGop(int64_t landed)
+{
+    const auto end = mRecentLandings.begin() + mLandingCount;
+    if (std::find(mRecentLandings.begin(), end, landed) != end) return false;
+    mRecentLandings[mLandingSlot] = landed;
+    mLandingSlot = (mLandingSlot + 1) % mRecentLandings.size();
+    if (mLandingCount < mRecentLandings.size()) ++mLandingCount;
+    return true;
+}
+
+PrefetchPlan VideoDecoder::recordAccess(int64_t target)
+{
+    const bool first = mLastRequest < 0;
+    const int64_t delta = first ? target : target - mLastRequest;
+    mLastRequest = target;
+    mDistantRequest = std::abs(delta) > 120;
+    if (first && !target) return {};
+    if (!first && !delta) {
+        mLinearRun = 0; // repaint: capture output on demand, preserve the prediction
+        return mPrediction;
+    }
+    mLinearRun = delta == 1 ? std::min(3u, mLinearRun + 1) : 0;
+    mPrediction = {};
+    if (first || std::abs(delta) > 64) { mDeltas = {}; return {}; }
+    std::move(mDeltas.begin()+1, mDeltas.end(), mDeltas.begin());
+    mDeltas.back() = int(delta);
+    if (mLinearRun >= 3) return {};
+
+    // Require two steps in the new direction; keep the constant-stride runway
+    // that works for steady playback at +2/+3 and for reverse scrubbing.
+    const int step = int(delta);
+    const int previous = mDeltas[mDeltas.size()-2];
+    if (step * previous <= 0) return {};
+    const bool uniform = std::all_of(mDeltas.end()-6, mDeltas.end(), [step](int d) { return d == step || !d; });
+    if (step == previous && step != 1 && (uniform || step * mDeltas[mDeltas.size()-3] <= 0)) {
+        mPrediction.offsets = {step, 2*step, 3*step};
+        return mPrediction;
+    }
+
+    // Track macro strides (>= 8 frames) while ignoring small +1..+7 interleaves.
+    // Center the three alternatives around the most recent macro step and decode
+    // them in increasing order to cover the corridor with one forward pass.
+    std::array<int, 17> frequency{};
+    int macros = 0, low = 65, high = 0, center = 0, samples = 0;
+    const int sign = step < 0 ? -1 : 1;
+    for (auto it = mDeltas.rbegin(); it != mDeltas.rend() && sign * *it > 0; ++it) {
+        const int magnitude = sign * *it;
+        if (magnitude <= 16) ++frequency[magnitude];
+        if (magnitude >= 8 && macros < 8) {
+            if (!macros) center = magnitude;
+            low = std::min(low, magnitude);
+            high = std::max(high, magnitude);
+            ++macros;
+        }
+        ++samples;
+    }
+    if (step >= 8 && macros >= 4 && high > low && high-low <= 12) {
+        mPrediction = {{center-1, center, center+1}, true};
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        ++mStats.corridor;
+#endif
+        return mPrediction;
+    }
+    // Short-offset frequency histogram: require recurring offsets to avoid
+    // launching a second decoder on an uncorrelated sequence of random clicks.
+    if (samples >= 4) {
+        int count = 0;
+        for (int i = 1; i <= 16; ++i) {
+            if (frequency[i] >= 2) ++count;
+        }
+        if (count >= 2) {
+            mPrediction.alternatives = true;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+            ++mStats.topK;
+#endif
+            for (int& offset : mPrediction.offsets) {
+                auto best = std::max_element(frequency.begin()+1, frequency.end());
+                if (!*best) break;
+                offset = sign * int(best - frequency.begin());
+                *best = 0;
+            }
+            // Shortest step first; decoder can reach longer alternatives by advancing.
+            const auto end = std::find(mPrediction.offsets.begin(), mPrediction.offsets.end(), 0);
+            std::sort(mPrediction.offsets.begin(), end, [sign](int a, int b) { return sign*a < sign*b; });
+            return mPrediction;
+        }
+    }
+    // Keep the previous median strategy for less-established gestures.
+    std::array<int,5> votes{};
+    int n = 0;
+    for (auto it=mDeltas.rbegin(); it!=mDeltas.rend() && n<5 && sign * *it > 0; ++it) votes[n++] = *it;
+    std::sort(votes.begin(), votes.begin()+n);
+    int stride = votes[n/2];
+    if (stride != 1 && votes[n-1]-votes[0] <= std::max(2, std::abs(stride)/3))
+        mPrediction.offsets = {stride, 2*stride, 3*stride};
+    return mPrediction;
+}
+
+void VideoDecoder::discardEditingCache()
+{
+    if (mEditing) {
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        mEditing->snapshot(mStats);
+#endif
+        mEditing.reset();
+    }
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+    mStats.hostBytes = mStats.gpuBytes = mStats.gpuLimit = 0;
+#endif
+}
+
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+CacheStats VideoDecoder::cacheStats()
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    CacheStats out = mStats;
+    if (mEditing) mEditing->snapshot(out);
+    return out;
+}
+#endif
+
+bool VideoDecoder::convert(const WebMiereDecodedFrameView& view, const OutputKey& key, const OutputPlanes& p)
+{
+    if (key.planar) return ConvertSurfaceToYUV420P(view, p.data[0], p.pitch[0], p.data[1], p.pitch[1],
+                                                  p.data[2], p.pitch[2], key.width, key.height);
+    return ConvertSurfaceToBGRA(view, p.data[0], p.pitch[0], key.width, key.height);
+}
+
+bool VideoDecoder::convertCached(const OutputKey& key, const OutputPlanes& dst, const AVFrame* color, AVFrame* mask)
+{
+    // Conversion helpers consume the supplied color and the matching mask.
+    // Restore the physical decoder's mask even if conversion throws.
+    struct RestoreMask { AVFrame*& slot; AVFrame* saved; ~RestoreMask() { slot = saved; } };
+    RestoreMask restore{mAlphaFrame, mAlphaFrame};
+    mAlphaFrame = mask;
+    return convert(surfaceView(color), key, dst);
+}
+
+bool VideoDecoder::renderPhysical(const OutputKey& key, const OutputPlanes& dst)
+{
+    WebMiereDecodedFrameView view{};
+    return DecodeFrameToSurface(key.frame, &view) && !cancelled() && convert(view, key, dst);
+}
+
+bool VideoDecoder::renderRequest(OutputKey key, const OutputPlanes& dst)
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    mLastReadError = 0;
+    mDecodeError = false;
+    mAlphaDecodeError = false;
+    if (!mOpened || !key.bytes() || (key.planar && mAlphaCodec)) return false;
+    key.frame = std::max(int64_t(0), key.frame);
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+    ++mStats.requests;
+#endif
+    const auto plan = recordAccess(key.frame);
+    if (!mEditing && !mIrregularTimeline && mLinearRun < 3) {
+        try { mEditing = std::make_unique<EditingCache>(mPathUtf8, mUseHw && (!mHasFrame || mFrame->format == AV_PIX_FMT_CUDA), mCodecCtx->hw_device_ctx, mHostMemory); }
+        catch (const std::bad_alloc&) {}
+    }
+    const bool recurring = mEditing && mEditing->rememberDemand(key);
+    bool hit = false, fromSurface = false, ok = false;
+    if (mEditing) hit = ok = mEditing->getOutput(key, dst);
+    if (!hit && mEditing && !(mHasFrame && key.frame == mCurrentFrame)) {
+        if (const CachedSurface* entry = mEditing->surfaces.find(key.frame)) {
+            ok = convertCached(key, dst, entry->color.get(), entry->mask.get());
+            if (ok) {
+                fromSurface = true;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+                ++mStats.gpuHits;
+#endif
+            }
+        }
+    }
+    if (!ok && mEditing) {
+        ok = mEditing->tryResync(*this, key, dst, plan.alternatives, fromSurface);
+    }
+    if (!ok) {
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        const bool current = mHasFrame && key.frame == mCurrentFrame;
+#endif
+        ok = renderPhysical(key, dst);
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        if (ok && current) ++mStats.physicalHits;
+#endif
+        if (!ok && mUseHw && mFallbackReason && ReopenCpu()) return renderPhysical(key, dst);
+    }
+    if (ok && mEditing) {
+        try {
+            const bool hasDeviceCopy = fromSurface || (mDistantRequest && mEditing->surfaces.find(key.frame));
+            if (!hit && mLinearRun < 3 && (!hasDeviceCopy || recurring)) mEditing->saveOutput(key, dst);
+            mEditing->predict(*this, key, plan);
+        } catch (const std::bad_alloc&) {}
+    }
+    return ok;
+}
+
+bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFrameView* outView)
+{
+    mFallbackReason = nullptr;
+    if (!outView) return false;
+
+    bool needSeek = !mHasFrame || targetFrame < mCurrentFrame;
+    if (!needSeek && targetFrame - mCurrentFrame > 12) {
+        const int64_t ahead = targetFrame - mCurrentFrame;
+        const int64_t key = mIrregularTimeline ? -1 : previousKey(targetFrame);
+        // A cue after the physical cursor must save the equivalent of a seek.
+        // With sparse/missing cues retain the existing bounded forward policy.
+        needSeek = key < 0 ? ahead > mShortSeekThreshold :
+                   key > mCurrentFrame + 12 || (key <= mCurrentFrame && ahead > 512);
+    }
+    if (needSeek && !SeekBeforeFrame(targetFrame)) return false;
+    const bool coldGop = needSeek && !mCancelEpoch && mHasFrame && firstVisitToGop(mCurrentFrame) && mDistantRequest;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+    if (coldGop) ++mStats.coldRuns;
+#endif
+    if (mCancelEpoch && targetFrame - mCurrentFrame > 128) return false;
+    unsigned steps = 0;
+    while (!mHasFrame || mCurrentFrame < targetFrame) {
+        if (cancelled() || (mCancelEpoch && ++steps > 128)) return false;
+        if (!coldGop || targetFrame - mCurrentFrame < 8) retainCurrent(coldGop);
+        if (!DecodeNext()) break;
+    }
+    if (!mHasFrame) return false;
+    if (mCurrentFrame < targetFrame && !(mEofDrained && targetFrame - mCurrentFrame == 1)) return false;
+    if (!ValidateDecodedFrameForView(mFrame)) return false;
+    if (targetFrame < mCurrentFrame && !mIrregularTimeline) {
+        // Seeking into a timestamp gap may initially land beyond the request.
+        mIrregularTimeline = true;
+        discardEditingCache();
+    }
+    if (targetFrame == mCurrentFrame) retainCurrent(coldGop);
+    *outView = surfaceView(mFrame);
+    return true;
+}
 
 bool VideoDecoder::ConvertSurfaceToBGRA(const WebMiereDecodedFrameView &view, uint8_t *dst, int dstRowBytes, int dstW, int dstH)
 {
+	struct ScratchHostMemorySync {
+		VideoDecoder *self;
+		~ScratchHostMemorySync() noexcept { self->UpdateScratchHostBytes(); }
+	} scratchSync{this};
 
 	const AVFrame *src = view.frame;
 	if (src == nullptr)
@@ -1249,38 +1587,9 @@ bool VideoDecoder::DecodeFrameToYUV420P(int64_t targetFrame,
 									   uint8_t *dstV, int dstVRowBytes,
 									   int dstWidth, int dstHeight)
 {
-	std::lock_guard<std::mutex> lock(mMutex);
-	mLastReadError = 0;
-
-	if (mAlphaCodec || !mOpened || dstY == nullptr || dstU == nullptr || dstV == nullptr)
-	{
-		return false;
-	}
-	if (targetFrame < 0)
-	{
-		targetFrame = 0;
-	}
-
-	WebMiereDecodedFrameView view;
-	const bool decoded = DecodeFrameToSurface(targetFrame, &view);
-	if (decoded &&
-		ConvertSurfaceToYUV420P(view, dstY, dstYRowBytes, dstU, dstURowBytes,
-								dstV, dstVRowBytes, dstWidth, dstHeight))
-	{
-		return true;
-	}
-
-	if (mUseHw && mFallbackReason != nullptr && ReopenCpu())
-	{
-		if (DecodeFrameToSurface(targetFrame, &view))
-		{
-			return ConvertSurfaceToYUV420P(view, dstY, dstYRowBytes, dstU, dstURowBytes,
-										   dstV, dstVRowBytes, dstWidth, dstHeight);
-		}
-	}
-	return false;
+    return renderRequest({targetFrame, dstWidth, dstHeight, true},
+                         {{dstY, dstU, dstV}, {dstYRowBytes, dstURowBytes, dstVRowBytes}});
 }
-
 
 bool VideoDecoder::ConvertSurfaceToYUV420P(const WebMiereDecodedFrameView &view,
 										   uint8_t *dstY, int dstYRowBytes,
@@ -1288,6 +1597,11 @@ bool VideoDecoder::ConvertSurfaceToYUV420P(const WebMiereDecodedFrameView &view,
 										   uint8_t *dstV, int dstVRowBytes,
 										   int dstW, int dstH)
 {
+	struct ScratchHostMemorySync {
+		VideoDecoder *self;
+		~ScratchHostMemorySync() noexcept { self->UpdateScratchHostBytes(); }
+	} scratchSync{this};
+
 	const AVFrame *src = view.frame;
 	if (src == nullptr || dstY == nullptr || dstU == nullptr || dstV == nullptr)
 	{
@@ -1810,6 +2124,11 @@ bool VideoDecoder::FreePinnedStaging()
 	if (cudaFreeHost(mPinnedStaging) != cudaSuccess) return false;
 	mPinnedStaging = nullptr;
 	mPinnedCapacity = 0;
+	if (mTrackedPinnedBytes > 0)
+	{
+		mHostMemory.sub(mTrackedPinnedBytes);
+		mTrackedPinnedBytes = 0;
+	}
 	return true;
 }
 
@@ -1850,6 +2169,8 @@ bool VideoDecoder::EnsurePinned(size_t bytes)
 	}
 	mPinnedStaging  = static_cast<uint8_t*>(p);
 	mPinnedCapacity = bytes;
+	mTrackedPinnedBytes = bytes;
+	mHostMemory.add(bytes);
 	return true;
 #else
 	(void)bytes;

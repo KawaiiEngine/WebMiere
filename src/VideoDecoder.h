@@ -18,6 +18,8 @@
 #include "PrSDKTypes.h"
 
 #include "HalfAlphaConverter.h"
+#include "EditingCache.h"
+#include <set>
 struct AVFormatContext;
 struct AVCodecContext;
 struct AVFrame;
@@ -49,15 +51,20 @@ public:
 	VideoDecoder(const VideoDecoder&) = delete;
 	VideoDecoder& operator=(const VideoDecoder&) = delete;
 
-	bool Open(const prUTF16Char *path);
+	bool Open(const prUTF16Char *path, int64_t frameCount);
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+	CacheStats cacheStats();
+#endif
 	void Close();
+	void SetHostMemoryTracker(HostMemoryTracker tracker) noexcept { mHostMemory = tracker; }
+	size_t EstimateOpenHostMemoryBytes() const noexcept;
 
 	bool IsOpen() const { return mOpened; }
 	bool HasAlpha() const { return mAlphaCodec != nullptr; }
 	int  Width()  const { return mWidth; }
 	int  Height() const { return mHeight; }
 	bool HadReadError() const noexcept { return mLastReadError != 0; }
-	bool HadDecodeError() const noexcept { return mAlphaDecodeError; }
+	bool HadDecodeError() const noexcept { return mDecodeError || mAlphaDecodeError; }
 	int  LastReadError() const noexcept { return mLastReadError; }
 
 	bool DecodeFrameToBGRA(int64_t targetFrame,
@@ -76,12 +83,38 @@ public:
 	void OnHwFormatRejected();
 
 private:
-	bool	OpenInternal(bool allowHw);
-	bool	ReopenCpu();
-	bool	DecodeToTargetAndConvert(int64_t targetFrame, uint8_t *dst, int rowBytes, int w, int h);
+	friend class EditingCache;
+    bool OpenInternal(bool allowHw, AVBufferRef* sharedDevice = nullptr);
+    bool ReopenCpu();
+    bool renderRequest(OutputKey key, const OutputPlanes& planes);
+    bool convertCached(const OutputKey& key, const OutputPlanes& planes, const AVFrame* color, AVFrame* mask);
+    bool renderPhysical(const OutputKey& key, const OutputPlanes& planes);
+    bool convert(const WebMiereDecodedFrameView& view, const OutputKey& key, const OutputPlanes& planes);
+    int64_t previousKey(int64_t target) const;
+    void observeFrame(int64_t previous);
+    void retainCurrent(bool coldGop);
+    void discardEditingCache();
+    PrefetchPlan recordAccess(int64_t target);
+    bool firstVisitToGop(int64_t landed);
+    bool cancelled() const { return mCancelEpoch && mCancelEpoch->load() != mJobEpoch; }
+    int64_t mFrameCount = 0, mLastRequest = -1;
+    std::array<int, 16> mDeltas{}; // recent signed steps; repeats are not steps
+    PrefetchPlan mPrediction{};
+    std::array<int64_t, 16> mRecentLandings{};
+    unsigned mLandingCount{}, mLandingSlot{};
+    bool mDistantRequest{};
+    unsigned mLinearRun = 3;
+    Nv12History* mWorkerTrail = nullptr; // scoped to the active prefetch decoder
+    bool mIrregularTimeline = false;
+    std::set<int64_t> mObservedKeys;
+    std::unique_ptr<EditingCache> mEditing;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+    CacheStats mStats{};
+#endif
+    const std::atomic<uint64_t>* mCancelEpoch = nullptr;
+    uint64_t mJobEpoch = 0;
 
-
-	bool	DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFrameView *outView);
+    bool	DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFrameView *outView);
 	bool	ConvertSurfaceToBGRA(const WebMiereDecodedFrameView &view, uint8_t *dst, int dstRowBytes, int dstW, int dstH);
 
 
@@ -128,6 +161,7 @@ private:
 	bool	DownloadBgraOutput(const AVFrame *color, uint8_t *dst, int dstPitch,
 							   int width, int height, void *stream, bool resizeAlpha);
 	void	MarkCudaCleanupFailed() noexcept;
+	void	UpdateScratchHostBytes() noexcept;
 
 
 	AVFormatContext	*mFmt;
@@ -164,6 +198,7 @@ private:
 	bool	mEofDrained;
 	int		mLastReadError;
 	bool	mFlushSent;
+	bool	mDecodeError = false;
 	bool	mAlphaDecodeError = false;
 
 
@@ -236,6 +271,11 @@ private:
 
 	uint8_t			*mPinnedStaging;
 	size_t			mPinnedCapacity;
+	HostMemoryTracker mHostMemory{};
+	size_t			mBaselineOpenHostBytes = 0;
+	size_t			mDynamicOpenDeltaBytes = 0;
+	size_t			mTrackedPinnedBytes = 0;
+	size_t			mTrackedScratchHostBytes = 0;
 
 	std::string	mPathUtf8;
 	bool		mOpened;

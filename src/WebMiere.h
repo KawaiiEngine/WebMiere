@@ -18,6 +18,7 @@
 #include "PrSDKPPixSuite.h"
 #include "PrSDKPPix2Suite.h"
 #include "PrSDKTimeSuite.h"
+#include "PrSDKMemoryManagerSuite.h"
 
 
 #include <windows.h>
@@ -26,9 +27,12 @@
 #define WEBMIERE_FILETYPE_WEBM   'VP9O'
 #define WEBMIERE_FILETYPE_MKV    'VP9M'
 #define WEBMIERE_VIDEO_SUBTYPE_VP9 'VP90'
+#define WEBMIERE_VIDEO_SUBTYPE_AV1 'AV01'
 
-#define WEBMIERE_FORMAT_NAME     "WebMiere (WebM/MKV)"
-#define WEBMIERE_FORMAT_SHORT    "WebMiere"
+#define WEBMIERE_FORMAT_NAME_WEBM   "WebMiere (WebM)"
+#define WEBMIERE_FORMAT_SHORT_WEBM  "WebMiere WebM"
+#define WEBMIERE_FORMAT_NAME_MKV    "WebMiere (MKV)"
+#define WEBMIERE_FORMAT_SHORT_MKV   "WebMiere MKV"
 
 
 #ifndef WEBMIERE_ENABLE_YUV420P_RETURN
@@ -103,6 +107,8 @@ typedef struct
 
 
 	void					*locks;
+	PrSDKMemoryManagerSuite	*MemoryManagerSuite;
+	csSDK_int32				memoryManagerSuiteVersion;
 } ImporterLocalRec, *ImporterLocalRecP, **ImporterLocalRecH;
 
 

@@ -40,6 +40,7 @@ public:
 	int  SampleRate() const { return mSampleRate; }
 	bool HadReadError() const noexcept { return mLastReadError != 0; }
 	int  LastReadError() const noexcept { return mLastReadError; }
+	size_t EstimateOpenHostMemoryBytes() const noexcept;
 
 
 	int64_t ReadSamples(int64_t startSample, int64_t numSamples, float **out, int outChannels);

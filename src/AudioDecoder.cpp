@@ -261,6 +261,31 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 }
 
 
+size_t AudioDecoder::EstimateOpenHostMemoryBytes() const noexcept
+{
+	if (!mOpened)
+	{
+		return 0;
+	}
+
+	// Host-side demuxer/index, Opus decoder context, and stereo float32 working buffers.
+	size_t bytes = 512 * 1024;
+	if (mFmt != nullptr && mAudioStream >= 0 &&
+		static_cast<unsigned int>(mAudioStream) < mFmt->nb_streams)
+	{
+		const int indexEntries = avformat_index_get_entries_count(mFmt->streams[mAudioStream]);
+		if (indexEntries > 0)
+		{
+			bytes += static_cast<size_t>(indexEntries) * 32;
+		}
+	}
+	const size_t sr = static_cast<size_t>(mSampleRate > 0 ? mSampleRate : 48000);
+	const size_t ch = static_cast<size_t>(mOutChannels > 0 ? mOutChannels : 2);
+	bytes += sr * ch * sizeof(float);
+	return bytes;
+}
+
+
 int64_t AudioDecoder::SampleIndexOf(const AVFrame *f) const
 {
 	int64_t pts = f->best_effort_timestamp;

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0 — 2026-11-29
+
+- Introducing KawaiiEngine™.
+- Improved editing performance.
+- Improved stability.
+
 ## 1.3.1 — 2026-11-23
 
 - Added GPU-accelerated resizing for VP9 alpha previews, including fractional downscaling.

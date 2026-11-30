@@ -61,6 +61,7 @@ Video-only files remain supported.
 
 Import and composite transparent VP9 Profile 0 clips in WebM or MKV in Premiere Pro. On supported NVIDIA GPUs, WebMiere also accelerates preview downscaling.
 
+> [!NOTE]
 > **Not sure whether your file is compatible?**  
 > [Check it with WebMiere Checker](https://kawaiiengine.github.io/WebMiere/checker/) — the check runs entirely in your browser, and nothing is uploaded. The Checker reads media metadata and cannot verify the VP9 alpha payload.
 
@@ -80,7 +81,8 @@ Each audio stream is exposed as a separate stereo track in Premiere Pro, in the 
 
 Recommended OBS recording properties:
 
-> **Note:** NVIDIA NVENC AV1 recording in OBS requires a GeForce RTX 40 Series GPU or newer.
+> [!NOTE]
+> NVIDIA NVENC AV1 recording in OBS requires a GeForce RTX 40 Series GPU or newer.
 
 - Output mode: Advanced
 - Recording format: Matroska Video (`.mkv`)

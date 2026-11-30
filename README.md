@@ -119,6 +119,9 @@ In the media tested so far, YouTube delivery streams have been CFR. True VFR rem
 - Existing single-track AV1 SDR/Opus editing and export behavior was also revalidated.
 - VP9 alpha import, transparency compositing, and MP4 export were verified in Adobe Premiere Pro.
 
+> [!NOTE]
+> As with any editing workflow, please review your exported videos from start to finish before publishing or delivering them.
+
 ## Unsupported Media
 
 - True variable-frame-rate video

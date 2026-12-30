@@ -19,6 +19,7 @@
 #include "PrSDKPPix2Suite.h"
 #include "PrSDKTimeSuite.h"
 #include "PrSDKMemoryManagerSuite.h"
+#include "Demuxer.h"
 
 
 #include <windows.h>
@@ -81,10 +82,8 @@ typedef struct
 	csSDK_int64				numFrames;
 
 
-	float					audioSampleRate;
-	csSDK_int32				numChannels;
-	PrAudioSample			numSampleFrames;
-	csSDK_int32				ffmpegAudioStreamIndex;
+	BY_HANDLE_FILE_INFORMATION			sourceFile;
+	MediaProbeInfo::AudioStreamProbeInfo	audio;
 
 
 	SPBasicSuite			*BasicSuite;

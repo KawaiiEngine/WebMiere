@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <cuda.h>
 #include <windows.h>
 extern "C" {
+#include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 #include <libavutil/mem.h>
 #include <libavutil/hwcontext.h>
@@ -21,6 +23,8 @@ extern "C" {
 namespace {
 constexpr size_t MiB = 1024 * 1024;
 constexpr size_t hostLimit = 96 * MiB;
+constexpr size_t outputSlots = 8;
+constexpr size_t spillLimit = 64 * MiB; // Included in hostLimit and hostProcessLimit.
 std::atomic<size_t> reservedHost{};
 constexpr size_t hostProcessLimit = 512 * MiB;
 constexpr size_t maxDeviceCache = size_t(6144) * MiB;
@@ -38,6 +42,74 @@ size_t deviceCacheLimit() {
 std::atomic<size_t> reservedGpu{};
 std::atomic<unsigned> workers{};
 constexpr unsigned maxWorkers = 2;
+
+// Keep only the pool and the presentation fields consumed by the converter.
+// Cloning the original AVFrame here would keep its VRAM allocation alive.
+FrameRef describe(const AVFrame* src) {
+    FrameRef desc(av_frame_alloc());
+    if (!desc || !src->hw_frames_ctx ||
+        !(desc->hw_frames_ctx = av_buffer_ref(src->hw_frames_ctx))) return {};
+    desc->width = src->width;
+    desc->height = src->height;
+    desc->pts = src->pts;
+    desc->best_effort_timestamp = src->best_effort_timestamp;
+    desc->color_range = src->color_range;
+    desc->colorspace = src->colorspace;
+    desc->color_trc = src->color_trc;
+    desc->color_primaries = src->color_primaries;
+    desc->chroma_location = src->chroma_location;
+    return desc;
+}
+
+FrameRef allocateSurface(const AVFrame* desc) {
+    FrameRef f(av_frame_alloc());
+    if (!f || av_hwframe_get_buffer(desc->hw_frames_ctx, f.get(), 0) < 0 ||
+        f->width < desc->width || f->height < desc->height ||
+        av_frame_copy_props(f.get(), desc) < 0) return {};
+    f->width = desc->width;
+    f->height = desc->height;
+    return f;
+}
+
+// Same CUDA device, visible NV12 rows only. Synchronous transfers make the
+// pair indivisible and avoid retaining decoder surfaces on a background queue.
+bool copyPair(const AVFrame* color, const AVFrame* mask, uint8_t* host, bool upload) {
+    auto* pool = reinterpret_cast<AVHWFramesContext*>(color->hw_frames_ctx->data);
+    auto* dev = static_cast<AVCUDADeviceContext*>(pool->device_ctx->hwctx);
+    if (cuCtxPushCurrent(dev->cuda_ctx) != CUDA_SUCCESS) return false;
+    bool ok = cuStreamSynchronize(dev->stream) == CUDA_SUCCESS;
+    for (const AVFrame* f : {color, mask}) {
+        if (!ok || !f) break;
+        const auto* ctx = reinterpret_cast<const AVHWFramesContext*>(f->hw_frames_ctx->data);
+        if (ctx->device_ctx->hwctx != dev || ctx->sw_format != AV_PIX_FMT_NV12 ||
+            f->width != color->width || f->height != color->height || f->pts != color->pts) {
+            ok = false;
+            break;
+        }
+        for (int plane = 0; plane < 2; ++plane) {
+            if (!f->data[plane] || f->linesize[plane] < f->width) { ok = false; break; }
+            CUDA_MEMCPY2D p{};
+            p.WidthInBytes = f->width;
+            p.Height = plane ? f->height/2 : f->height;
+            p.srcMemoryType = upload ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_DEVICE;
+            p.dstMemoryType = upload ? CU_MEMORYTYPE_DEVICE : CU_MEMORYTYPE_HOST;
+            p.srcPitch = upload ? f->width : f->linesize[plane];
+            p.dstPitch = upload ? f->linesize[plane] : f->width;
+            if (upload) {
+                p.srcHost = host;
+                p.dstDevice = reinterpret_cast<CUdeviceptr>(f->data[plane]);
+            } else {
+                p.srcDevice = reinterpret_cast<CUdeviceptr>(f->data[plane]);
+                p.dstHost = host;
+            }
+            if (cuMemcpy2D(&p) != CUDA_SUCCESS) { ok = false; break; }
+            host += p.WidthInBytes * p.Height;
+        }
+    }
+    if (upload && cuStreamSynchronize(nullptr) != CUDA_SUCCESS) ok = false;
+    CUcontext popped{};
+    return cuCtxPopCurrent(&popped) == CUDA_SUCCESS && ok;
+}
 
 OutputPlanes packed(const OutputKey& key, uint8_t* data) {
     if (!key.planar) return {{data}, {4 * key.width}};
@@ -83,7 +155,8 @@ struct EditingCache::WorkerCursor {
 };
 
 EditingCache::EditingCache(const std::string& path, bool hardware, AVBufferRef* device, HostMemoryTracker hostMemory)
-    : path_(path), hardware_(hardware), device_(device ? av_buffer_ref(device) : nullptr), hostMemory_(hostMemory) {}
+    : surfaces(2048, this), path_(path), hardware_(hardware),
+      device_(device ? av_buffer_ref(device) : nullptr), hostMemory_(hostMemory) {}
 
 EditingCache::~EditingCache() {
     {
@@ -96,24 +169,39 @@ EditingCache::~EditingCache() {
     av_buffer_unref(&device_);
 }
 
-Nv12History::Nv12History(size_t slots) : configuredLimit_(deviceCacheLimit()), slots_(slots) {}
+Nv12History::Nv12History(size_t slots, EditingCache* owner)
+    : owner_(owner), configuredLimit_(deviceCacheLimit()), slots_(slots) {}
 
 Nv12History::~Nv12History() {
-    surfaces_.clear();
+    lookup_.clear();
+    targets_.clear();
+    transit_.clear();
     reservedGpu.fetch_sub(gpuReserved_);
 }
 
 const CachedSurface* Nv12History::find(int64_t frame) const {
-    auto it = std::find_if(surfaces_.rbegin(), surfaces_.rend(),
-                           [frame](const CachedSurface& s) { return s.frame == frame; });
-    return it == surfaces_.rend() ? nullptr : &*it;
+    const auto it = lookup_.find(frame);
+    return it == lookup_.end() ? nullptr : &*it->second;
 }
 
-void Nv12History::save(int64_t index, AVFrame* color, AVFrame* mask, AVCUDADeviceContext* device, bool coldGop) {
+// Main decoder only. Predictive lookups must not promote speculative frames.
+void Nv12History::touch(int64_t index) {
+    auto it = lookup_.find(index);
+    if (it == lookup_.end()) return;
+    auto node = it->second;
+    targets_.splice(targets_.end(), node->requested ? targets_ : transit_, node);
+    node->requested = true;
+}
+
+void Nv12History::save(int64_t index, AVFrame* color, AVFrame* mask, AVCUDADeviceContext* device,
+                       bool coldGop, bool requested) {
     // NVDEC in the bundled FFmpeg 8.1.2 copies normal output to a refcounted
     // allocation. Never retain a mapped CUVID surface (buf[1] unmaps it).
     if (!configuredLimit_ || !color->buf[0] || color->buf[1] || (mask && (!mask->buf[0] || mask->buf[1]))) return;
-    if (find(index)) return;
+    if (find(index)) {
+        if (requested) touch(index);
+        return;
+    }
     const size_t bytes = color->buf[0]->size + (mask ? mask->buf[0]->size : 0);
     if (!bytes) return;
     if (!probeCountdown_) {
@@ -146,13 +234,31 @@ void Nv12History::save(int64_t index, AVFrame* color, AVFrame* mask, AVCUDADevic
         if (used + add <= gpuLimit_) gpuReserved_ = goal;
     }
     if (bytes > gpuReserved_) return;
-    while (!surfaces_.empty() && (gpuBytes_ + bytes > gpuReserved_ || surfaces_.size() >= slots_)) {
-        gpuBytes_ -= surfaces_.front().bytes;
-        surfaces_.pop_front();
-    }
-    CachedSurface entry{index, FrameRef(av_frame_clone(color)), FrameRef(mask ? av_frame_clone(mask) : nullptr), bytes};
+    CachedSurface entry{index, FrameRef(av_frame_clone(color)), FrameRef(mask ? av_frame_clone(mask) : nullptr),
+                        bytes, requested};
     if (!entry.color || (mask && !entry.mask)) return;
-    surfaces_.push_back(std::move(entry));
+    while (!lookup_.empty() && (gpuBytes_ + bytes > gpuReserved_ || lookup_.size() >= slots_)) {
+        // A long walk through a GOP must not evict every requested frame.
+        // Keep a reverse-step pair on distant jumps under pressure. Local
+        // navigation can reserve a wider window of up to seven neighbours.
+        if (!requested && transit_.empty() && targets_.size() == 1) return;
+        const size_t neighbours = std::min<size_t>(coldGop ? 2 : 7, lookup_.size()/4);
+        const bool evictTransit = targets_.empty() ||
+            (!transit_.empty() && (!requested || transit_.size() > neighbours));
+        auto& victims = evictTransit ? transit_ : targets_;
+        if (!evictTransit && owner_) owner_->spill(victims.front());
+        gpuBytes_ -= victims.front().bytes;
+        lookup_.erase(victims.front().frame);
+        victims.pop_front();
+    }
+    auto& queue = requested ? targets_ : transit_;
+    queue.push_back(std::move(entry));
+    try {
+        lookup_.emplace(index, std::prev(queue.end()));
+    } catch (...) {
+        queue.pop_back();
+        throw;
+    }
     gpuBytes_ += bytes;
 }
 
@@ -192,6 +298,88 @@ void EditingCache::FreePixels::operator()(uint8_t* p) const noexcept {
     hostMemory.sub(capacity);
 }
 
+EditingCache::Pixels EditingCache::allocatePixels(size_t bytes) {
+    Pixels pixels{nullptr, FreePixels{bytes,hostMemory_}};
+    size_t used = reservedHost.load();
+    do {
+        if (bytes > hostProcessLimit - used) return pixels;
+    } while (!reservedHost.compare_exchange_weak(used, used + bytes));
+    pixels.reset(static_cast<uint8_t*>(av_malloc(bytes)));
+    if (pixels) hostMemory_.add(bytes);
+    else reservedHost.fetch_sub(bytes);
+    return pixels;
+}
+
+// Called with mutex_ held. Outstanding readers own a shared reference and
+// remain charged to both the process budget and Premiere until the last use.
+void EditingCache::dropSpill() {
+    spillBytes_ -= spills_.back()->pixels.get_deleter().capacity;
+    spills_.pop_back();
+}
+
+void EditingCache::spill(const CachedSurface& s) noexcept {
+    const AVFrame* f = s.color.get();
+    if (!hardware_ || !device_ || !WebMiereIsValidYuv420Size(f->width, f->height)) return;
+    const size_t bytes = size_t(f->width) * f->height * 3 / 2 * (s.mask ? 2 : 1);
+    if (bytes > spillLimit) return;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& item : spills_) if (item->frame == s.frame) return;
+        }
+        auto pixels = allocatePixels(bytes);
+        if (!pixels) return;
+        auto color = describe(f);
+        auto mask = s.mask ? describe(s.mask.get()) : FrameRef{};
+        if (!color || (s.mask && !mask) || !copyPair(f,s.mask.get(),pixels.get(),false)) {
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+            ++stats_.spillFailures;
+#endif
+            return;
+        }
+        auto item = std::make_shared<Spill>(Spill{s.frame,std::move(color),std::move(mask),std::move(pixels)});
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (!spills_.empty() && (spillBytes_ + bytes > spillLimit || spills_.size() >= 64))
+            dropSpill();
+        while (!outputs_.empty() && hostBytes_ + spillBytes_ + bytes > hostLimit) {
+            hostBytes_ -= outputs_.back().pixels.get_deleter().capacity;
+            outputs_.pop_back();
+        }
+        spills_.push_front(std::move(item));
+        spillBytes_ += bytes;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        ++stats_.spills;
+#endif
+    } catch (const std::bad_alloc&) {
+        // Optional retention. The requested image is still available.
+    }
+}
+
+bool EditingCache::restore(int64_t frame, bool alpha, FrameRef& color, FrameRef& mask) {
+    std::shared_ptr<Spill> item;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = std::find_if(spills_.begin(), spills_.end(),
+            [frame](const auto& s) { return s->frame == frame; });
+        if (it == spills_.end() || bool((*it)->mask) != alpha) return false;
+        item = *it;
+        spills_.splice(spills_.begin(),spills_,it);
+    }
+    // Upload into temporary FFmpeg pool buffers, not the live decoder cursor.
+    // The normal CUDA converter then handles any requested size and format.
+    color = allocateSurface(item->color.get());
+    if (alpha) mask = allocateSurface(item->mask.get());
+    if (!color || (alpha && !mask) || !copyPair(color.get(),mask.get(),item->pixels.get(),true)) {
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+        ++stats_.spillFailures;
+#endif
+        color.reset();
+        mask.reset();
+        return false;
+    }
+    return true;
+}
+
 EditingCache::Output EditingCache::allocateOutput(const OutputKey& key, bool prefetched) {
     // Leave tail padding for SIMD software converters. Never copy padding to PPix.
     const size_t bytes = key.bytes() + 64;
@@ -204,7 +392,7 @@ EditingCache::Output EditingCache::allocateOutput(const OutputKey& key, bool pre
     if (bytes > hostLimit) return result;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!outputs_.empty() && (hostBytes_ + bytes > hostLimit || outputs_.size() >= 8) &&
+        if (!outputs_.empty() && (hostBytes_ + spillBytes_ + bytes > hostLimit || outputs_.size() >= outputSlots) &&
             outputs_.back().pixels.get_deleter().capacity == bytes) {
             result.pixels = std::move(outputs_.back().pixels);
             outputs_.pop_back();
@@ -212,16 +400,7 @@ EditingCache::Output EditingCache::allocateOutput(const OutputKey& key, bool pre
             return result;
         }
     }
-    size_t used = reservedHost.load();
-    do {
-        if (used + bytes > hostProcessLimit) return result;
-    } while (!reservedHost.compare_exchange_weak(used, used + bytes));
-    result.pixels.reset(static_cast<uint8_t*>(av_malloc(bytes)));
-    if (!result.pixels) {
-        reservedHost.fetch_sub(bytes);
-    } else {
-        hostMemory_.add(bytes);
-    }
+    result.pixels = allocatePixels(bytes);
     return result;
 }
 
@@ -229,7 +408,8 @@ EditingCache::Output EditingCache::allocateOutput(const OutputKey& key, bool pre
 void EditingCache::publish(Output&& output) {
     for (const auto& item : outputs_) if (item.key == output.key) return;
     const size_t bytes = output.pixels.get_deleter().capacity;
-    while (!outputs_.empty() && (hostBytes_ + bytes > hostLimit || outputs_.size() >= 8)) {
+    while (!spills_.empty() && spillBytes_ + bytes > hostLimit) dropSpill();
+    while (!outputs_.empty() && (hostBytes_ + spillBytes_ + bytes > hostLimit || outputs_.size() >= outputSlots)) {
         hostBytes_ -= outputs_.back().pixels.get_deleter().capacity;
         outputs_.pop_back();
     }
@@ -474,7 +654,10 @@ void EditingCache::snapshot(CacheStats& out) {
     out.completed += stats_.completed;
     out.trailHits += stats_.trailHits;
     out.budgetDrops += stats_.budgetDrops;
-    out.hostBytes = hostBytes_;
+    out.spills += stats_.spills;
+    out.spillFailures += stats_.spillFailures;
+    out.spillBytes = spillBytes_;
+    out.hostBytes = hostBytes_ + spillBytes_;
     out.gpuBytes = surfaces.bytes() + workerSurfaceBytes_.load();
     out.gpuLimit = surfaces.limit();
 }

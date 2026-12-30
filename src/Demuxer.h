@@ -16,6 +16,7 @@
 
 #include "PrSDKTypes.h"
 #include "WebMiereLimits.h"
+#include "AacTimeline.h"
 
 
 enum WebMiereCodec
@@ -24,6 +25,7 @@ enum WebMiereCodec
 	WEBMIERE_CODEC_VP9,
 	WEBMIERE_CODEC_AV1,
 	WEBMIERE_CODEC_OPUS,
+	WEBMIERE_CODEC_AAC,
 	WEBMIERE_CODEC_OTHER
 };
 
@@ -56,6 +58,7 @@ struct MediaProbeInfo
 		int			timeBaseDen;
 		int			initialPaddingSamples;
 		int			seekPrerollSamples;
+		AacTimeline	aac;
 	} audioStreams[kWebMiereMaxAudioStreams];
 };
 

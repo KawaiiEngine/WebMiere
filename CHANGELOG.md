@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.0 — 2026-12-31
+
+- Added AAC-LC audio support for MKV files, including up to six stereo tracks at 44.1 or 48 kHz.
+- Improved KawaiiEngine™.
+
 ## 1.4.0 — 2026-11-29
 
 - Introducing KawaiiEngine™.

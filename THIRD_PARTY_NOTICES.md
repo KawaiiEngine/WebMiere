@@ -24,12 +24,10 @@ WebMiere dynamically links to the current KawaiiEngine shared FFmpeg build.
 
 - FFmpeg version: 8.1.2
 - FFmpeg commit: `38b88335f99e76ed89ff3c93f877fdefce736c13`
-- Build identity: `n8.1.2-kawaiiengine-webmiere`
+- Build identity: `n8.1.2-kawaiiengine-webmiere-aac`
 - License reported by the runtime: `LGPL version 3 or later`
-- Build repository: `KawaiiEngine/WebMiere-FFmpeg`
-- Corresponding factory Release: https://github.com/KawaiiEngine/WebMiere-FFmpeg/releases/tag/ffmpeg-webmiere-8.1.2-4
 - Linkage: dynamic/shared DLL linkage
-- Local FFmpeg source changes: none
+- KawaiiEngine modified FFmpeg on 2026-12-28 to add optional timestamp-based PNS initialization for AAC-LC decoding. The `webmiere_pns_pts` option is disabled by default and enabled by WebMiere for AAC-LC.
 - Installed license texts: `assets\licenses\FFmpeg-COPYING.LGPLv3.txt` and `assets\licenses\FFmpeg-COPYING.GPLv3.txt`
 
 Runtime contains exactly:
@@ -42,9 +40,9 @@ swscale-9.dll
 swresample-6.dll
 ```
 
-The exact FFmpeg source archives, build information, configuration records, license records, source-change diff, SHA-256 manifests, and provenance records are included at `assets\licenses\source\FFmpeg-WebMiere-8.1.2-4-Corresponding-Source.zip`.
+The exact FFmpeg source archives, build information, configuration records, license records, source-change diff, SHA-256 manifests, and build instructions are included at `assets\licenses\source\FFmpeg-WebMiere-8.1.2-5-Corresponding-Source.zip`.
 
-The normal AV1 path uses NVIDIA AV1 hardware decode. CPU decoding is a diagnostic/development path: AV1 CPU decode uses libdav1d, while VP9 CPU decode uses the FFmpeg native decoder.
+WebMiere requires a supported NVIDIA GPU. AV1 requires NVIDIA hardware decoding support. CPU fallback uses libdav1d for AV1 and the native FFmpeg decoder for VP9.
 
 ## dav1d
 
@@ -54,14 +52,14 @@ The normal AV1 path uses NVIDIA AV1 hardware decode. CPU decoding is a diagnosti
 - Linkage: the static dav1d library is linked into FFmpeg `avcodec-62.dll`.
 - No separate `dav1d.dll` or `libdav1d.dll` is shipped.
 - Installed license text: `assets\licenses\dav1d-COPYING.BSD-2-Clause.txt`, copied from the exact pinned upstream `COPYING`.
-- The exact corresponding dav1d source archive and build records are included in `assets\licenses\source\FFmpeg-WebMiere-8.1.2-4-Corresponding-Source.zip`.
+- The exact corresponding dav1d source archive and build records are included in `assets\licenses\source\FFmpeg-WebMiere-8.1.2-5-Corresponding-Source.zip`.
 
 ## nv-codec-headers
 
 - Version: 13.0.19.0
 - Commit: `e844e5b26f46bb77479f063029595293aa8f812d`
 - Used to build FFmpeg NVDEC support.
-- The source archive is included in `assets\licenses\source\FFmpeg-WebMiere-8.1.2-4-Corresponding-Source.zip` with the FFmpeg source material.
+- The source archive is included in `assets\licenses\source\FFmpeg-WebMiere-8.1.2-5-Corresponding-Source.zip` with the FFmpeg source material.
 - Installed license notices: `assets\licenses\nv-codec-headers-MIT.txt`, extracted verbatim from the pinned source headers.
 - The headers carry complete MIT-style copyright, permission, and disclaimer notices in the pinned source archive.
 

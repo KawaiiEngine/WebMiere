@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "PrSDKTypes.h"
+#include "AacTimeline.h"
 
 struct AVFormatContext;
 struct AVCodecContext;
@@ -32,7 +33,7 @@ public:
 	AudioDecoder& operator=(const AudioDecoder&) = delete;
 
 
-	bool Open(const prUTF16Char *path, int ffmpegAudioStreamIndex);
+	bool Open(const prUTF16Char *path, int ffmpegAudioStreamIndex, const AacTimeline *aac = nullptr);
 	void Close();
 
 	bool IsOpen()     const { return mOpened; }
@@ -46,14 +47,19 @@ public:
 	int64_t ReadSamples(int64_t startSample, int64_t numSamples, float **out, int outChannels);
 
 private:
+	bool	ValidateAacStream(const AVFormatContext *fmt) const;
+	bool	OpenAacCodec();
+	int		PositionAac(int64_t firstIndex);
+	int		DecodeAacUnit(int64_t index, bool scan);
+	int		EnsureAacUnit(int64_t index);
+	int64_t	ReadAac(int64_t start, int64_t count, float **out, int channels);
+
 	bool	SeekToSample(int64_t targetSample);
-	bool	TrySeekViaVideoCue(int64_t targetSample);
-	bool	SeekViaAudioIndex(int64_t targetSample);
+	bool	PositionOpus(int stream, int64_t seekSample, int64_t targetSample);
 	bool	DecodeAppendOneFrame();
 	bool	EnsureSwr(const AVFrame *f);
-	int64_t	SampleIndexOf(const AVFrame *f) const;
+	int64_t	OpusPacketStart(int64_t pts) const;
 	int64_t	LeftoverCount() const;
-	void	CompactLeftover();
 
 
 	AVFormatContext	*mFmt;
@@ -64,6 +70,12 @@ private:
 	bool			mHasPendingPacket;
 	SwrContext		*mSwr;
 
+	// A valid AAC frame stays in mFrame for subsequent partial reads.
+	AVFrame		*mAacExtra = nullptr;
+	AacTimeline	mAacTimeline{};
+	int64_t		mAacIndex = -1;
+	bool		mAacPristine = false;
+
 
 	int	mAudioStream;
 	int	mVideoStream;
@@ -72,6 +84,9 @@ private:
 	int	mTimeBaseNum;
 	int	mTimeBaseDen;
 	int64_t	mAudioStartTime;
+	int64_t	mFirstPacketPts = 0;
+	int64_t	mDecodeFrom = 0;
+	bool	mOpusPristine = false;
 	int64_t	mInitialPaddingSamples;
 	int64_t	mSeekPrerollSamples;
 
@@ -82,7 +97,6 @@ private:
 
 
 	std::vector<std::vector<float>>	mLeftover;
-	std::vector<std::vector<float>>	mScratch;
 	size_t	mFront;
 	int64_t	mHeadSample;
 	bool	mResync;

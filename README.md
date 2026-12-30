@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/webmiere-hero.png" alt="WebMiere - OBS and YouTube-style VP9, AV1, and Opus importer for Adobe Premiere Pro" width="100%">
+  <img src="docs/images/webmiere-hero.png" alt="WebMiere - OBS and YouTube-style VP9, AV1, Opus, and AAC-LC importer for Adobe Premiere Pro" width="100%">
 </p>
 
 # WebMiere
@@ -8,7 +8,7 @@
 
 WebMiere is a native Windows x64 importer for supported OBS multi-track Matroska recordings and YouTube-style `.webm`/`.mkv` media, provided the files match its documented media requirements.
 
-Import VP9 or AV1 video with up to six independent Opus stereo tracks, exposed separately in Premiere Pro.
+Import VP9 or AV1 video with up to six independent Opus or AAC-LC stereo tracks, exposed separately in Premiere Pro.
 
 **No ProRes transcode. No proxy prep. No WAV extraction.**
 
@@ -50,9 +50,9 @@ WebMiere uses NVIDIA NVDEC, CUDA, and NPP, and prioritizes responsive timeline e
 | **Color** | SDR, BT.709 matrix, limited range |
 | **Frame Rate** | Constant frame rate |
 | **Maximum Dimensions** | 8192 × 4320 |
-| **Audio Codec** | Opus |
+| **Audio Codec** | Opus (WebM or MKV) / AAC-LC (MKV only) |
 | **Audio Streams** | None, or 1–6 independent streams |
-| **Audio Format** | Stereo, 48 kHz per stream |
+| **Audio Format** | Stereo, 48 kHz for Opus or 44.1 / 48 kHz for AAC-LC |
 | **Premiere Output** | Separate stereo audio tracks |
 
 Video-only files remain supported.
@@ -75,7 +75,7 @@ If SmartScreen appears, select **More info** → **Run anyway**.
 
 ## OBS Multi-Track Recordings
 
-WebMiere can import supported OBS Matroska recordings containing AV1 Main video and up to six independent Opus stereo audio tracks.
+WebMiere can import supported OBS Matroska recordings containing AV1 Main video and up to six independent Opus or AAC-LC stereo audio tracks.
 
 Each audio stream is exposed as a separate stereo track in Premiere Pro, in the same order in which it appears in the Matroska container.
 
@@ -106,7 +106,7 @@ Assign sources to recording tracks through OBS Advanced Audio Properties. For ex
 - Track 5: music
 - Track 6: auxiliary source
 
-This is an example, not a required layout. Track contents are user-defined. WebMiere does not distribute an OBS profile or scene collection; this section provides setup guidance only.
+Choose your own track layout. WebMiere does not include an OBS profile or scene collection.
 
 ## YouTube-Style Media and Frame Rate
 
@@ -122,7 +122,7 @@ In the media tested so far, YouTube delivery streams have been CFR. True VFR rem
 - VP9 alpha import, transparency compositing, and MP4 export were verified in Adobe Premiere Pro.
 
 > [!NOTE]
-> As with any editing workflow, please review your exported videos from start to finish before publishing or delivering them.
+> Review the full export before publishing or delivering it.
 
 ## Unsupported Media
 
@@ -135,8 +135,9 @@ In the media tested so far, YouTube delivery streams have been CFR. True VFR rem
 - H.264, HEVC, ProRes, and other non-VP9/non-AV1 video codecs
 - More than one video stream
 - More than six audio streams
-- AAC, Vorbis, and other audio codecs besides Opus
-- Mixed audio sample rates or channel counts, or any sample rate other than 48 kHz
+- Audio codecs other than Opus and AAC-LC, including HE-AAC and Vorbis
+- Mixed audio codecs, sample rates, or channel counts
+- Sample rates outside the supported range for each codec
 - Mono, surround, or other multichannel audio
 - Audio streams with different start times
 
@@ -184,7 +185,7 @@ assets\
     Microsoft-Visual-Cpp-Redistributable.txt
     THIRD_PARTY_NOTICES.md
     source\
-      FFmpeg-WebMiere-8.1.2-4-Corresponding-Source.zip
+      FFmpeg-WebMiere-8.1.2-5-Corresponding-Source.zip
 ffmpeg\
   avcodec-62.dll
   avformat-62.dll
@@ -215,7 +216,7 @@ Official prebuilt binaries and the installer are distributed through the officia
 
 Source files under `src/` are licensed under the Mozilla Public License 2.0. The corresponding source for each official binary release is identified by its release tag or source archive. The installer, artwork, characters, logos, branding, and other materials are not licensed under the MPL unless expressly stated.
 
-The FFmpeg runtime used by WebMiere is built from pinned source revisions. The Official Package includes the corresponding source archive in `assets\licenses\source`, with related build, configuration, license, checksum, diff, and provenance records included under `assets\licenses`.
+The FFmpeg runtime used by WebMiere is built from pinned source revisions with local modifications and is licensed under the GNU LGPL version 3 or later. The Official Package includes the corresponding source archive in `assets\licenses\source`, with related build, configuration, license, checksum, diff, and provenance records included under `assets\licenses`.
 
 Third-party license texts and notices applicable to the distributed binaries are included with the official binary package.
 
@@ -246,19 +247,19 @@ A `.webm` or `.mkv` extension does not guarantee compatibility. Compare the file
 - **Pixel format:** 8-bit YUV 4:2:0
 - **Color:** SDR, BT.709 matrix, limited range
 - **AV1 hardware:** For normal AV1 use, the system has an NVIDIA GPU with AV1 hardware decode support
-- **Audio:** Video-only, or one to six independent Opus stereo streams at 48 kHz
+- **Audio:** Video-only, or one to six stereo tracks using Opus at 48 kHz or AAC-LC at 44.1 or 48 kHz (MKV only)
 - **Audio timing:** All enabled audio streams use the same format and begin at the same source time
 - **File integrity:** Fully downloaded and not truncated
 
 For systems without NVIDIA AV1 hardware decode support, use VP9/Opus media instead of AV1/Opus.
 
-If another importer is installed, WebMiere is designed to take supported VP9/Opus and AV1 SDR/Opus media and pass unsupported media back to Premiere so another importer can handle it.
+WebMiere handles supported VP9 and AV1 SDR files with Opus or AAC-LC audio. Premiere Pro can try another installed importer for unsupported files.
 
 If a YouTube download that should be supported does not import, download it again before investigating further. Incomplete downloads and unusual remuxing tools can produce files outside the normal supported YouTube-style VP9/Opus or AV1 SDR/Opus shape.
 
 ## Known Behavior
 
-- Short audio gaps may be filled with silence.
+- Audio timestamp discontinuities may cause synchronization issues.
 - Some YouTube-style clips may briefly hold the last video frame.
 - Variable-frame-rate clips may open with repeated or skipped frames.
 

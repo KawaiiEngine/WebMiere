@@ -92,7 +92,7 @@ private:
     bool convert(const WebMiereDecodedFrameView& view, const OutputKey& key, const OutputPlanes& planes);
     int64_t previousKey(int64_t target) const;
     void observeFrame(int64_t previous);
-    void retainCurrent(bool coldGop);
+    void retainCurrent(bool coldGop, bool requested = false);
     void discardEditingCache();
     PrefetchPlan recordAccess(int64_t target);
     bool firstVisitToGop(int64_t landed);

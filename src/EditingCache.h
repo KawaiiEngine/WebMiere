@@ -12,7 +12,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
+#include <unordered_map>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -26,6 +26,7 @@ struct AVBufferRef;
 struct AVFrame;
 struct AVCUDADeviceContext;
 class VideoDecoder;
+class EditingCache;
 
 struct OutputKey {
     int64_t frame;
@@ -67,9 +68,11 @@ struct CacheStats {
     uint64_t requests{}, hostHits{}, prefetchHits{}, gpuHits{}, physicalHits{};
     uint64_t seeks{}, decoded{}, predicted{}, completed{}, hostBytes{}, gpuBytes{}, gpuLimit{};
     uint64_t topK{}, corridor{}, trailHits{}, budgetDrops{}, coldRuns{}, resyncs{}, resyncDecoded{};
+    uint64_t spills{}, spillHits{}, spillBytes{}, spillFailures{};
 };
 
 constexpr size_t kCacheStatsV1Size = offsetof(CacheStats, topK);
+constexpr size_t kCacheStatsV2Size = offsetof(CacheStats, spills);
 #endif
 
 struct FrameDeleter { void operator()(AVFrame* f) const noexcept; };
@@ -79,24 +82,29 @@ struct CachedSurface {
     int64_t frame;
     FrameRef color, mask;
     size_t bytes;
+    bool requested;
 };
 
 // Each decoder owns its own FFmpeg frame references. Both histories charge the
 // same process-wide device budget; no frame outlives its decoder generation.
 class Nv12History {
 public:
-    explicit Nv12History(size_t slots = 2048);
+    explicit Nv12History(size_t slots = 2048, EditingCache* owner = nullptr);
     ~Nv12History();
     Nv12History(const Nv12History&) = delete;
     Nv12History& operator=(const Nv12History&) = delete;
     const CachedSurface* find(int64_t index) const;
-    void save(int64_t index, AVFrame* color, AVFrame* mask, AVCUDADeviceContext* device, bool coldGop);
+    void touch(int64_t index);
+    void save(int64_t index, AVFrame* color, AVFrame* mask, AVCUDADeviceContext* device,
+              bool coldGop, bool requested);
     size_t bytes() const { return gpuBytes_; }
 #if WEBMIERE_ENABLE_DIAGNOSTICS
     size_t limit() const { return gpuLimit_; }
 #endif
 private:
-    std::deque<CachedSurface> surfaces_;
+    std::list<CachedSurface> targets_, transit_;
+    std::unordered_map<int64_t, std::list<CachedSurface>::iterator> lookup_;
+    EditingCache* const owner_;
     size_t gpuBytes_{}, gpuLimit_{}, gpuReserved_{};
     const size_t configuredLimit_, slots_;
     unsigned probeCountdown_{};
@@ -113,23 +121,36 @@ public:
                    bool alternatives, bool& fromSurface);
     bool rememberDemand(const OutputKey& key);
     bool getOutput(const OutputKey& key, const OutputPlanes& destination);
+    bool restore(int64_t frame, bool alpha, FrameRef& color, FrameRef& mask);
     void saveOutput(const OutputKey& key, const OutputPlanes& source);
     void predict(VideoDecoder& owner, const OutputKey& key, const PrefetchPlan& plan);
 #if WEBMIERE_ENABLE_DIAGNOSTICS
     void snapshot(CacheStats& out);
 #endif
 private:
+    friend class Nv12History;
     struct FreePixels {
         size_t capacity{};
         HostMemoryTracker hostMemory{};
         void operator()(uint8_t* p) const noexcept;
     };
+    using Pixels = std::unique_ptr<uint8_t, FreePixels>;
+    struct Spill {
+        int64_t frame;
+        FrameRef color, mask; // Metadata and pool references only, no device buffers.
+        Pixels pixels;
+    };
+    Pixels allocatePixels(size_t bytes);
+    void spill(const CachedSurface& surface) noexcept;
+    void dropSpill();
+    std::list<std::shared_ptr<Spill>> spills_;
+    size_t spillBytes_{};
     struct Output {
         OutputKey key;
 #if WEBMIERE_ENABLE_DIAGNOSTICS
         bool prefetched{};
 #endif
-        std::unique_ptr<uint8_t, FreePixels> pixels;
+        Pixels pixels;
     };
     Output allocateOutput(const OutputKey& key, bool prefetched);
     void publish(Output&& output);

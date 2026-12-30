@@ -91,7 +91,7 @@
         <span class="chip">AV1</span>
         <span class="chip">8-bit 4:2:0</span>
         <span class="chip">SDR · BT.709</span>
-        <span class="chip">Opus, up to 6 tracks</span>
+        <span class="chip">Opus or AAC-LC, up to 6 tracks</span>
         <span class="chip">CFR</span>
       </div>
       <p class="scope-note">
@@ -227,7 +227,7 @@ async function handleFile(file) {
 
     renderResult(
       file.name,
-      analyzeMediaInfo(result),
+      analyzeMediaInfo(result, file.name),
       result
     );
 
@@ -247,7 +247,7 @@ async function handleFile(file) {
   }
 }
 
-function analyzeMediaInfo(result) {
+function analyzeMediaInfo(result, filename) {
   const checks = [];
   const tracks = result.media.track;
 
@@ -260,15 +260,18 @@ function analyzeMediaInfo(result) {
   const audios =
     tracks.filter((track) => track['@type'] === 'Audio');
 
+  const isAac = audios.length > 0 && audios.every((audio) => /^aac(?:[ -]lc)?$/i.test(audio.Format));
   const container =
     String(general.Format || '').toLowerCase();
 
   addCheck(
     checks,
     'Container',
-    container === 'webm' || container === 'matroska',
+    isAac
+      ? container === 'matroska' && /\.mkv$/i.test(filename)
+      : container === 'webm' || container === 'matroska',
     general.Format || 'Not reported',
-    'Matroska / WebM'
+    isAac ? 'Matroska (.mkv)' : 'Matroska / WebM'
   );
 
   if (videos.length === 0) {
@@ -439,43 +442,54 @@ function analyzeMediaInfo(result) {
       '1–6 independent tracks'
     );
 
-    const formats =
-      uniqueValues(
-        audios.map(
-          (audio) => audio.Format || 'unknown'
-        )
-      );
+    const formats = uniqueValues(audios.map((audio) => audio.Format || 'unknown'));
+    const isOpus = audios.every((audio) => /^opus$/i.test(audio.Format));
 
     addCheck(
       checks,
       'Audio codec',
-      audios.every(
-        (audio) =>
-          String(audio.Format || '').toLowerCase() === 'opus'
-      ),
+      isOpus || isAac,
       formats.join(', '),
-      'Opus on every track'
+      'All Opus or all AAC-LC'
     );
 
-    const audioDescriptions =
-      uniqueValues(
-        audios.map(
-          (audio) =>
-            `${Number(audio.SamplingRate || 0) || '?'} Hz · ${Number(audio.Channels || 0) || '?'} ch`
-        )
-      );
+    if (isAac) {
+      const profiles = audios.map(aacProfile);
+      const unsupported = profiles.includes('Unsupported');
+      if (!unsupported && profiles.includes('Unknown')) {
+        addWarning(checks, 'AAC profile', 'Not fully reported', 'AAC-LC on every track');
+      } else {
+        addCheck(checks, 'AAC profile', !unsupported, uniqueValues(profiles).join(', '), 'AAC-LC on every track');
+      }
+    }
 
-    addCheck(
-      checks,
-      'Audio format',
-      audios.every(
-        (audio) =>
-          Number(audio.SamplingRate) === 48000 &&
-          Number(audio.Channels) === 2
-      ),
-      audioDescriptions.join(', '),
-      '48 kHz stereo on every track'
-    );
+    const audioDescriptions = uniqueValues(audios.map((audio) =>
+      `${Number(audio.SamplingRate) || '?'} Hz · ${Number(audio.Channels) || '?'} ch`
+    ));
+    const expected = isAac
+      ? 'Stereo, 1,024 samples per frame, all tracks at 44.1 or 48 kHz'
+      : '48 kHz stereo on every track';
+
+    if (isAac) {
+      const known = (n) => Number.isFinite(n) && n > 0;
+      const rates = audios.map((audio) => Number(audio.SamplingRate));
+      const knownRates = rates.filter(known);
+      const channels = audios.map((audio) => Number(audio.Channels));
+      const samples = audios.map((audio) => Number(audio.SamplesPerFrame));
+      const invalid = new Set(knownRates).size > 1 ||
+        knownRates.some((rate) => rate !== 44100 && rate !== 48000) ||
+        channels.some((n) => known(n) && n !== 2) ||
+        samples.some((n) => known(n) && n !== 1024);
+      if (!invalid && ![...rates, ...channels, ...samples].every(known)) {
+        addWarning(checks, 'Audio format', 'Not fully reported', expected);
+      } else {
+        addCheck(checks, 'Audio format', !invalid, audioDescriptions.join(', '), expected);
+      }
+    } else {
+      addCheck(checks, 'Audio format', audios.every((audio) =>
+        Number(audio.SamplingRate) === 48000 && Number(audio.Channels) === 2
+      ), audioDescriptions.join(', '), expected);
+    }
 
     if (audios.length > 1) {
       const delays =
@@ -546,6 +560,20 @@ function addWarning(checks, label, value, expected) {
     expected,
     state: 'warn'
   });
+}
+
+function aacProfile(audio) {
+  // MediaInfo can combine object type and container ID (e.g. "2 / A_AAC-2").
+  const details = [audio.Format, audio.Format_String, audio.Format_Profile,
+    audio.Format_AdditionalFeatures, audio.Format_Commercial, audio.Format_Commercial_IfAny]
+    .filter(Boolean).join(' ');
+
+  if (/HE[ -]?AAC|SBR|\bPS\b|xHE|USAC|\b(?:Main|LTP|LD|ELD|SSR|ER|Scalable)\b/i.test(details) ||
+      [audio.Format_Settings_SBR, audio.Format_Settings_PS].some((v) => /^yes\b/i.test(v))) {
+    return 'Unsupported';
+  }
+
+  return /\bLC\b|Low Complexity/i.test(details) ? 'AAC-LC' : 'Unknown';
 }
 
 function normalizeVp9Profile(value) {

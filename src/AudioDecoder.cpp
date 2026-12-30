@@ -10,8 +10,10 @@
 #define __STDC_CONSTANT_MACROS
 
 #include "AudioDecoder.h"
+#include "WebMiereColorPolicy.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <string>
 #include <cstring>
 
@@ -19,7 +21,9 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/dict.h>
 #include <libavutil/frame.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/samplefmt.h>
 #include <libavutil/channel_layout.h>
@@ -105,6 +109,13 @@ void AudioDecoder::Close()
 	{
 		av_frame_free(&mFrame);
 	}
+	if (mAacExtra)
+	{
+		av_frame_free(&mAacExtra);
+	}
+	mAacTimeline = {};
+	mAacIndex = -1;
+	mAacPristine = false;
 	if (mCodecCtx)
 	{
 		avcodec_free_context(&mCodecCtx);
@@ -115,7 +126,7 @@ void AudioDecoder::Close()
 	}
 
 	mLeftover.clear();
-	mScratch.clear();
+	mOpusPristine = false;
 	mAudioStream	= -1;
 	mVideoStream	= -1;
 	mFront			= 0;
@@ -133,7 +144,7 @@ void AudioDecoder::Close()
 }
 
 
-bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
+bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex, const AacTimeline *aac)
 {
 	Close();
 
@@ -162,15 +173,43 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 	}
 
 	mAudioStream = ffmpegAudioStreamIndex;
-	mVideoStream = av_find_best_stream(mFmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+	mVideoStream = WebMiereSingleVideoStream(mFmt);
 	AVStream *st = mFmt->streams[mAudioStream];
-	if (st == nullptr || st->codecpar == nullptr ||
+	if (mVideoStream < 0 || st == nullptr || st->codecpar == nullptr ||
 		st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
 	{
 		Close();
 		return false;
 	}
 
+
+	if (aac != nullptr)
+	{
+		mAacTimeline = *aac;
+		int64_t first = 0;
+		if (aac->length <= 0 || !ValidateAacStream(mFmt) ||
+			!AacPacketIndex(*aac, aac->firstPacketPts, first) ||
+			(first != -1 && (first != 0 || aac->firstPacketPts != aac->firstPts)) ||
+			!OpenAacCodec())
+		{
+			Close();
+			return false;
+		}
+
+		mFrame = av_frame_alloc();
+		mAacExtra = av_frame_alloc();
+		mPacket = av_packet_alloc();
+		if (!mFrame || !mAacExtra || !mPacket)
+		{
+			Close();
+			return false;
+		}
+		mSampleRate = aac->sampleRate;
+		mOutChannels = 2;
+		mAacPristine = true;
+		mOpened = true;
+		return true;
+	}
 
 	if (st->codecpar->codec_id != AV_CODEC_ID_OPUS)
 	{
@@ -184,7 +223,7 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 		return false;
 	}
 
-	if (st->codecpar->sample_rate != 48000)
+	if (st->codecpar->sample_rate != 48000 || st->time_base.num <= 0 || st->time_base.den <= 0)
 	{
 		Close();
 		return false;
@@ -208,6 +247,10 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 		Close();
 		return false;
 	}
+	// A fresh Opus decoder would otherwise consume its delay even when
+	// opened several hours into the stream. Keep raw packet boundaries.
+	mCodecCtx->pkt_timebase = st->time_base;
+	mCodecCtx->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
 	if (avcodec_open2(mCodecCtx, dec, nullptr) < 0)
 	{
 		Close();
@@ -224,18 +267,21 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 	mTimeBaseDen = st->time_base.den;
 	const int64_t rawStartTime = (st->start_time == AV_NOPTS_VALUE) ? 0 : st->start_time;
 	mAudioStartTime = rawStartTime;
-	mInitialPaddingSamples = (st->codecpar->initial_padding > 0)
-		? static_cast<int64_t>(st->codecpar->initial_padding)
-		: 0;
-	const int64_t fallbackPreroll = static_cast<int64_t>(mSampleRate) * 80 / 1000;
-	mSeekPrerollSamples = (st->codecpar->seek_preroll > 0)
-		? static_cast<int64_t>(st->codecpar->seek_preroll)
-		: fallbackPreroll;
-	const int64_t maxPreroll = static_cast<int64_t>(mSampleRate);
-	if (mSeekPrerollSamples > maxPreroll)
+	// FFmpeg's Matroska demuxer adds CodecDelay (rounded to ticks) to
+	// stream start_time. Undo that step before measuring packet distances.
+	const int delay = (std::max)(0, st->codecpar->initial_padding);
+	const int64_t ticks = av_rescale_q(delay, AVRational{1, 48000}, st->time_base);
+	if (ticks < 0 || rawStartTime <= INT64_MIN + ticks)
 	{
-		mSeekPrerollSamples = maxPreroll;
+		Close();
+		return false;
 	}
+	mFirstPacketPts = rawStartTime - ticks;
+	mInitialPaddingSamples = delay ? delay : (std::max)(0, mCodecCtx->delay);
+	// Near a cue, the nominal 80 ms can leave appreciable differences in
+	// predictive state. Warm up locally, with the same bound at any hour.
+	constexpr int kWarmup = 48000 * 7 / 10;
+	mSeekPrerollSamples = std::clamp(st->codecpar->seek_preroll, kWarmup, mSampleRate);
 
 	mFrame         = av_frame_alloc();
 	mPacket        = av_packet_alloc();
@@ -248,7 +294,7 @@ bool AudioDecoder::Open(const prUTF16Char *path, int ffmpegAudioStreamIndex)
 	}
 
 	mLeftover.assign(static_cast<size_t>(mOutChannels), std::vector<float>());
-	mScratch.assign(static_cast<size_t>(mOutChannels), std::vector<float>());
+	mOpusPristine = true;
 	mFront		= 0;
 	mHeadSample	= -1;
 	mResync		= true;
@@ -268,7 +314,7 @@ size_t AudioDecoder::EstimateOpenHostMemoryBytes() const noexcept
 		return 0;
 	}
 
-	// Host-side demuxer/index, Opus decoder context, and stereo float32 working buffers.
+	// Host-side demuxer/index, decoder context, and stereo float32 working buffers.
 	size_t bytes = 512 * 1024;
 	if (mFmt != nullptr && mAudioStream >= 0 &&
 		static_cast<unsigned int>(mAudioStream) < mFmt->nb_streams)
@@ -286,39 +332,240 @@ size_t AudioDecoder::EstimateOpenHostMemoryBytes() const noexcept
 }
 
 
-int64_t AudioDecoder::SampleIndexOf(const AVFrame *f) const
-{
-	int64_t pts = f->best_effort_timestamp;
-	if (pts == AV_NOPTS_VALUE)
-	{
-		pts = f->pts;
-	}
-	if (pts == AV_NOPTS_VALUE)
-	{
+namespace {
+constexpr int64_t kAacSamples = 1024;
+constexpr int64_t kAacPreroll = 2;
+}
 
-		return (mHeadSample >= 0) ? (mHeadSample + LeftoverCount()) : 0;
-	}
-	AVRational tb     = { mTimeBaseNum, mTimeBaseDen };
-	AVRational srBase = { 1, mSampleRate };
-	pts -= mAudioStartTime;
-	if (pts < 0)
+bool AudioDecoder::ValidateAacStream(const AVFormatContext *fmt) const
+{
+	if (!fmt || static_cast<unsigned>(mAudioStream) >= fmt->nb_streams ||
+		static_cast<unsigned>(mVideoStream) >= fmt->nb_streams ||
+		WebMiereSingleVideoStream(fmt) != mVideoStream)
+		return false;
+	const AVStream *audio = fmt->streams[mAudioStream];
+	const AVStream *video = fmt->streams[mVideoStream];
+	const AVCodecParameters *par = audio ? audio->codecpar : nullptr;
+	return SupportedAac(par) && par->sample_rate == mAacTimeline.sampleRate &&
+		audio->time_base.num > 0 && audio->time_base.den > 0 &&
+		audio->time_base.num == mAacTimeline.timeBaseNum &&
+		audio->time_base.den == mAacTimeline.timeBaseDen &&
+		video && video->codecpar && video->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+		video->time_base.num > 0 && video->time_base.den > 0;
+}
+
+bool AudioDecoder::OpenAacCodec()
+{
+	const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+	if (!codec)
+		return false;
+	avcodec_free_context(&mCodecCtx);
+	mCodecCtx = avcodec_alloc_context3(codec);
+	const AVStream *st = mFmt->streams[mAudioStream];
+	if (!mCodecCtx || avcodec_parameters_to_context(mCodecCtx, st->codecpar) < 0)
+		return false;
+	mCodecCtx->pkt_timebase = st->time_base;
+
+	// A stock decoder leaves the option in the dictionary. Never silently
+	// use a different noise sequence for scrubbing and conforming.
+	AVDictionary *options = nullptr;
+	int result = av_dict_set(&options, "webmiere_pns_pts", "1", 0);
+	if (result >= 0)
+		result = avcodec_open2(mCodecCtx, codec, &options);
+	const bool consumed = av_dict_count(options) == 0;
+	av_dict_free(&options);
+	return result >= 0 && consumed;
+}
+
+int AudioDecoder::PositionAac(int64_t firstIndex)
+{
+	// A cue at timestamp zero can skip the negative-PTS priming packet.
+	// Always use natural input order to reconstruct the head of the clip.
+	if (firstIndex <= 0)
 	{
-		pts = 0;
-	}
-	else if (pts > 0 && mHeadSample < 0 && mInitialPaddingSamples > 0)
-	{
-		const int64_t paddingTime = av_rescale_q_rnd(
-			mInitialPaddingSamples,
-			srBase,
-			tb,
-			AV_ROUND_UP);
-		if (pts <= paddingTime + 1)
+		if (mAacPristine)
+			return 0;
+		AVFormatContext *fresh = nullptr;
+		int result = avformat_open_input(&fresh, mFmt->url, nullptr, nullptr);
+		if (result >= 0)
+			result = avformat_find_stream_info(fresh, nullptr);
+		if (result < 0 || !ValidateAacStream(fresh))
 		{
-			pts = 0;
+			avformat_close_input(&fresh);
+			return result < 0 ? result : AVERROR_INVALIDDATA;
 		}
+		avformat_close_input(&mFmt);
+		mFmt = fresh;
+		return 0;
 	}
-	const int64_t sample = av_rescale_q(pts, tb, srBase);
-	return (sample > 0) ? sample : 0;
+
+	// Land slightly before the two required AUs. Discard packets up to
+	// the exact grid position, without decoding an entire GOP of audio.
+	const AVRational videoBase = mFmt->streams[mVideoStream]->time_base;
+	const AVRational audioBase = mFmt->streams[mAudioStream]->time_base;
+	const int64_t origin = av_rescale_q(mAacTimeline.firstPts, audioBase, videoBase);
+	const int64_t lead = firstIndex > 12 ? firstIndex - 12 : 0;
+	const int64_t offset = av_rescale_q(lead, mAacTimeline.unitTimeBase(), videoBase);
+	if (origin == AV_NOPTS_VALUE || offset < 0 || origin > INT64_MAX - offset)
+		return AVERROR_INVALIDDATA;
+	return av_seek_frame(mFmt, mVideoStream, origin + offset, AVSEEK_FLAG_BACKWARD);
+}
+
+int AudioDecoder::DecodeAacUnit(int64_t index, bool scan)
+{
+	// A Cue can be arbitrarily far from the requested AU. The first packet
+	// establishes the distance. Every skipped AU must then advance exactly
+	// one position, so the target itself bounds the scan even on long GOPs.
+	int64_t expected = scan ? -2 : index;
+	for (;;)
+	{
+		int result;
+		do
+		{
+			av_packet_unref(mPacket);
+			result = av_read_frame(mFmt, mPacket);
+			if (result < 0)
+				return result;
+		} while (mPacket->stream_index != mAudioStream);
+
+		int64_t packetIndex = 0;
+		if (!AacPacketIndex(mAacTimeline, mPacket->pts, packetIndex) ||
+			packetIndex > index || (expected != -2 && packetIndex != expected))
+			return AVERROR_INVALIDDATA;
+		if (mPacket->size <= 0 || (mPacket->flags & AV_PKT_FLAG_CORRUPT) ||
+			av_packet_get_side_data(mPacket, AV_PKT_DATA_NEW_EXTRADATA, nullptr) ||
+			av_packet_get_side_data(mPacket, AV_PKT_DATA_PARAM_CHANGE, nullptr))
+			return AVERROR_INVALIDDATA;
+		if (packetIndex < index)
+		{
+			expected = packetIndex + 1;
+			continue;
+		}
+		if ((index == -1 && mPacket->pts != mAacTimeline.firstPacketPts) ||
+			(index == 0 && mPacket->pts != mAacTimeline.firstPts))
+			return AVERROR_INVALIDDATA;
+
+		// The accepted format carries exactly one raw AAC-LC AU per block.
+		// FFmpeg applies any priming/terminal skip metadata once.
+		result = avcodec_send_packet(mCodecCtx, mPacket);
+		av_packet_unref(mPacket);
+		if (result < 0)
+			return result;
+		result = avcodec_receive_frame(mCodecCtx, mFrame);
+		// A fresh AAC context can consume one frame of initial_padding even
+		// when started midstream. Only the first discarded pre-roll AU can
+		// be empty here. Never allow a missing requested or adjacent AU.
+		if (result == AVERROR(EAGAIN) &&
+			(index == -1 || (scan && index > 0 && mCodecCtx->initial_padding == kAacSamples)))
+			return 0;
+		if (result < 0)
+			return result;
+		if (mFrame->format != AV_SAMPLE_FMT_FLTP || mFrame->sample_rate != mSampleRate ||
+			mFrame->ch_layout.nb_channels != 2 ||
+			av_channel_layout_channel_from_index(&mFrame->ch_layout, 0) != AV_CHAN_FRONT_LEFT ||
+			av_channel_layout_channel_from_index(&mFrame->ch_layout, 1) != AV_CHAN_FRONT_RIGHT ||
+			mCodecCtx->profile != AV_PROFILE_AAC_LOW || mFrame->decode_error_flags ||
+			(mFrame->flags & AV_FRAME_FLAG_CORRUPT) || !mFrame->data[0] || !mFrame->data[1] ||
+			mFrame->nb_samples <= 0 || mFrame->nb_samples > kAacSamples)
+			return AVERROR_INVALIDDATA;
+		if (index >= 0 && mFrame->nb_samples < kAacSamples &&
+			mAacTimeline.length - index * kAacSamples != mFrame->nb_samples)
+			return AVERROR_INVALIDDATA;
+		result = avcodec_receive_frame(mCodecCtx, mAacExtra);
+		if (result != AVERROR(EAGAIN))
+			return result < 0 ? result : AVERROR_INVALIDDATA;
+		return 0;
+	}
+}
+
+int AudioDecoder::EnsureAacUnit(int64_t index)
+{
+	if (index == mAacIndex)
+		return 0;
+
+	const bool adjacent = mAacIndex >= 0 && index == mAacIndex + 1;
+	mAacIndex = -1;
+	int64_t first = index;
+	if (!adjacent)
+	{
+		if (index > kAacPreroll)
+			first = index - kAacPreroll;
+		else if (!AacPacketIndex(mAacTimeline, mAacTimeline.firstPacketPts, first))
+			return AVERROR_INVALIDDATA;
+		const int result = PositionAac(first);
+		if (result < 0)
+		{
+			mAacPristine = false;
+			return result;
+		}
+		// Start every discontinuity with the same window and PNS state.
+		if (!mAacPristine && !OpenAacCodec())
+			return AVERROR_EXTERNAL;
+		mAacPristine = false;
+	}
+	for (int64_t i = first; i <= index; ++i)
+	{
+		const int result = DecodeAacUnit(i, !adjacent && i == first && first > 0);
+		if (result < 0)
+			return result;
+	}
+	mAacIndex = index;
+	return 0;
+}
+
+int64_t AudioDecoder::ReadAac(int64_t start, int64_t count, float **out, int channels)
+{
+	if (start >= mAacTimeline.length)
+		return 0;
+	const int64_t remaining = mAacTimeline.length - start;
+	if (count > remaining)
+		count = remaining;
+	int64_t delivered = 0;
+	while (delivered < count)
+	{
+		const int64_t sample = start + delivered;
+		const int result = EnsureAacUnit(sample / kAacSamples);
+		if (result < 0)
+		{
+			mLastReadError = result;
+			break;
+		}
+		const int64_t offset = sample % kAacSamples;
+		const int64_t available = mFrame->nb_samples - offset;
+		const int64_t n = available < count - delivered ? available : count - delivered;
+		if (n <= 0)
+		{
+			mLastReadError = AVERROR_INVALIDDATA;
+			break;
+		}
+		for (int ch = 0; ch < channels; ++ch)
+		{
+			if (out[ch])
+				std::memcpy(out[ch] + delivered,
+					reinterpret_cast<const float*>(mFrame->data[ch]) + offset,
+					static_cast<size_t>(n) * sizeof(float));
+		}
+		delivered += n;
+	}
+	return delivered;
+}
+
+
+int64_t AudioDecoder::OpusPacketStart(int64_t pts) const
+{
+	// Opus packets contain a whole number of 2.5 ms units, even when
+	// duration changes. Round the distance from the first coded packet
+	// once, then subtract the exact pre-skip in samples. A negative start
+	// is real priming audio and may span more than one decoded frame.
+	if (pts == AV_NOPTS_VALUE || pts < mFirstPacketPts ||
+		(mFirstPacketPts < 0 && pts > INT64_MAX + mFirstPacketPts))
+		return AV_NOPTS_VALUE;
+	constexpr int64_t quantum = 120;
+	const AVRational tb{mTimeBaseNum, mTimeBaseDen};
+	const int64_t units = av_rescale_q(pts - mFirstPacketPts, tb, AVRational{1, 400});
+	if (units < 0 || units > INT64_MAX / quantum)
+		return AV_NOPTS_VALUE;
+	return units * quantum - mInitialPaddingSamples;
 }
 
 int64_t AudioDecoder::LeftoverCount() const
@@ -331,37 +578,6 @@ int64_t AudioDecoder::LeftoverCount() const
 	const int64_t front = static_cast<int64_t>(mFront);
 	return (total > front) ? (total - front) : 0;
 }
-
-void AudioDecoder::CompactLeftover()
-{
-
-	if (mFront >= static_cast<size_t>(mSampleRate))
-	{
-		const int64_t remaining = LeftoverCount();
-		for (size_t ch = 0; ch < mLeftover.size(); ch++)
-		{
-			std::vector<float> &buf = mLeftover[ch];
-			if (remaining > 0 && mFront < buf.size())
-			{
-				size_t keep = static_cast<size_t>(remaining);
-				const size_t available = buf.size() - mFront;
-				if (keep > available)
-				{
-					keep = available;
-				}
-				std::memmove(buf.data(), buf.data() + mFront,
-							 keep * sizeof(float));
-				buf.resize(keep);
-			}
-			else
-			{
-				buf.clear();
-			}
-		}
-		mFront = 0;
-	}
-}
-
 
 bool AudioDecoder::EnsureSwr(const AVFrame *f)
 {
@@ -416,70 +632,59 @@ bool AudioDecoder::DecodeAppendOneFrame()
 		if (ret == 0)
 		{
 
-			if (mResync && LeftoverCount() == 0)
+			if (mResync)
 			{
-				mHeadSample = SampleIndexOf(mFrame);
+				const int64_t pts = mFrame->pts != AV_NOPTS_VALUE
+					? mFrame->pts : mFrame->best_effort_timestamp;
+				mHeadSample = OpusPacketStart(pts);
+				if (mHeadSample == AV_NOPTS_VALUE)
+				{
+					mLastReadError = AVERROR_INVALIDDATA;
+					return false;
+				}
 				mResync = false;
 			}
 
-			if (!EnsureSwr(mFrame))
+			// Manual skip also exposes Matroska DiscardPadding. The leading
+			// skip is already represented by the signed sample position.
+			const auto *trim = av_frame_get_side_data(mFrame, AV_FRAME_DATA_SKIP_SAMPLES);
+			const int samples = mFrame->nb_samples;
+			if ((trim && trim->size < 10) || samples <= 0 ||
+				mFrame->sample_rate != mSampleRate || mFrame->ch_layout.nb_channels != mOutChannels)
+			{
+				mLastReadError = AVERROR_INVALIDDATA;
+				return false;
+			}
+			const uint32_t discard = trim ? AV_RL32(trim->data + 4) : 0;
+			if (discard > static_cast<uint32_t>(samples))
+			{
+				mLastReadError = AVERROR_INVALIDDATA;
+				return false;
+			}
+			const int keep = samples - static_cast<int>(discard);
+			if (!keep)
+				continue;
+
+			// Only called with the old block exhausted. Reuse one planar
+			// buffer and avoid copying the previous preroll on every frame.
+			mFront = 0;
+			uint8_t *planes[2]{};
+			for (int ch = 0; ch < mOutChannels; ++ch)
+			{
+				mLeftover[ch].resize(keep);
+				planes[ch] = reinterpret_cast<uint8_t*>(mLeftover[ch].data());
+			}
+			if (mFrame->format == AV_SAMPLE_FMT_FLTP)
+			{
+				for (int ch = 0; ch < mOutChannels; ++ch)
+					std::memcpy(planes[ch], mFrame->extended_data[ch], keep * sizeof(float));
+			}
+			else if (!EnsureSwr(mFrame) ||
+				swr_convert(mSwr, planes, keep, mFrame->extended_data, keep) != keep)
 			{
 				mLastReadError = AVERROR_EXTERNAL;
+				mResync = true;
 				return false;
-			}
-
-			const int inSamples = mFrame->nb_samples;
-			const int outMax    = static_cast<int>(swr_get_out_samples(mSwr, inSamples));
-			if (outMax < 0)
-			{
-				mLastReadError = outMax;
-				return false;
-			}
-			if (outMax == 0)
-			{
-				return true;
-			}
-
-			const size_t oldSize = mLeftover[0].size();
-			const size_t outCount = static_cast<size_t>(outMax);
-			if (mScratch.size() != mLeftover.size())
-			{
-				mScratch.assign(mLeftover.size(), std::vector<float>());
-			}
-			for (size_t ch = 0; ch < mScratch.size(); ch++)
-			{
-				mScratch[ch].resize(outCount);
-			}
-
-			uint8_t *outPlanes[8] = { nullptr };
-			for (int ch = 0; ch < mOutChannels && ch < 8; ch++)
-			{
-				outPlanes[ch] = reinterpret_cast<uint8_t*>(mScratch[static_cast<size_t>(ch)].data());
-			}
-
-			int got = swr_convert(mSwr, outPlanes, outMax,
-								  mFrame->extended_data, inSamples);
-			if (got < 0)
-			{
-				mLastReadError = got;
-				return false;
-			}
-
-
-			const size_t gotCount = static_cast<size_t>(got);
-			for (size_t ch = 0; ch < mLeftover.size(); ch++)
-			{
-				mLeftover[ch].reserve(oldSize + gotCount);
-			}
-			for (size_t ch = 0; ch < mLeftover.size(); ch++)
-			{
-				mLeftover[ch].resize(oldSize + gotCount);
-				if (gotCount > 0)
-				{
-					std::memcpy(mLeftover[ch].data() + oldSize,
-								mScratch[ch].data(),
-								gotCount * sizeof(float));
-				}
 			}
 			return true;
 		}
@@ -539,6 +744,17 @@ bool AudioDecoder::DecodeAppendOneFrame()
 		}
 		if (mPacket->stream_index == mAudioStream)
 		{
+			// Skip compressed packets between a video cue and the preroll.
+			// Keep one maximum-length packet in front of the warm-up.
+			if (mResync && mDecodeFrom > 0)
+			{
+				const int64_t sample = OpusPacketStart(mPacket->pts);
+				if (sample != AV_NOPTS_VALUE && sample < mDecodeFrom)
+				{
+					av_packet_unref(mPacket);
+					continue;
+				}
+			}
 			int sret = avcodec_send_packet(mCodecCtx, mPacket);
 			if (sret == AVERROR(EAGAIN))
 			{
@@ -560,228 +776,89 @@ bool AudioDecoder::DecodeAppendOneFrame()
 
 bool AudioDecoder::SeekToSample(int64_t targetSample)
 {
-	if (targetSample < 0)
+	if (targetSample > INT64_MAX - mInitialPaddingSamples)
 	{
-		targetSample = 0;
+		mLastReadError = AVERROR(EINVAL);
+		return false;
 	}
 
-	if (targetSample > mSeekPrerollSamples && mVideoStream >= 0)
+	// A video cue is normally much cheaper than building an audio index.
+	// Use the same resync and exact sample discard for both seek paths.
+	int64_t lead = mSeekPrerollSamples;
+	if (targetSample > lead && mVideoStream >= 0 &&
+		PositionOpus(mVideoStream, targetSample - lead, targetSample))
+		return true;
+
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		if (TrySeekViaVideoCue(targetSample))
-		{
+		const int64_t seekSample = targetSample > lead ? targetSample - lead : 0;
+		if (PositionOpus(mAudioStream, seekSample, targetSample))
 			return true;
-		}
-
-		mLastReadError = 0;
+		if (!seekSample || mEof || mLastReadError != AVERROR_INVALIDDATA)
+			break;
+		lead *= 2;
 	}
-
-	return SeekViaAudioIndex(targetSample);
+	mResync = true;
+	return false;
 }
 
-
-bool AudioDecoder::TrySeekViaVideoCue(int64_t targetSample)
+bool AudioDecoder::PositionOpus(int stream, int64_t seekSample, int64_t targetSample)
 {
-	if (mFmt == nullptr || mVideoStream < 0 ||
-		static_cast<unsigned int>(mVideoStream) >= mFmt->nb_streams ||
-		targetSample <= mSeekPrerollSamples)
+	const AVStream *st = mFmt->streams[stream];
+	if (!st || st->time_base.num <= 0 || st->time_base.den <= 0)
 	{
+		mLastReadError = AVERROR_INVALIDDATA;
 		return false;
 	}
-
-	AVStream *videoStream = mFmt->streams[mVideoStream];
-	if (videoStream == nullptr ||
-		videoStream->time_base.num <= 0 || videoStream->time_base.den <= 0)
+	const AVRational audioBase{mTimeBaseNum, mTimeBaseDen};
+	const int64_t origin = av_rescale_q(mAudioStartTime, audioBase, st->time_base);
+	const int64_t offset = av_rescale_q(seekSample, AVRational{1, 48000}, st->time_base);
+	if (origin == AV_NOPTS_VALUE || offset < 0 || origin > INT64_MAX - offset)
 	{
+		mLastReadError = AVERROR_INVALIDDATA;
 		return false;
 	}
-
-	const AVRational sampleBase = { 1, mSampleRate };
-	const int64_t seekSample = targetSample - mSeekPrerollSamples;
-	const int64_t videoStartTime =
-		(videoStream->start_time == AV_NOPTS_VALUE) ? 0 : videoStream->start_time;
-	const int64_t videoTs =
-		av_rescale_q(seekSample, sampleBase, videoStream->time_base) + videoStartTime;
-
-	const int seekResult =
-		av_seek_frame(mFmt, mVideoStream, videoTs, AVSEEK_FLAG_BACKWARD);
-	if (seekResult < 0)
+	const bool naturalHead = mOpusPristine && !seekSample;
+	mOpusPristine = false;
+	mLastReadError = 0;
+	mEof = false;
+	mResync = true;
+	if (!naturalHead)
 	{
-		mLastReadError = seekResult;
-		return false;
-	}
-
-	avcodec_flush_buffers(mCodecCtx);
-	if (mHasPendingPacket)
-	{
-		av_packet_unref(mPendingPacket);
-		mHasPendingPacket = false;
-	}
-	for (size_t ch = 0; ch < mLeftover.size(); ch++)
-	{
-		mLeftover[ch].clear();
-	}
-	mFront			= 0;
-	mHeadSample		= -1;
-	mResync			= true;
-	mEof			= false;
-	mLastReadError	= 0;
-	mFlushSent		= false;
-
-	while (LeftoverCount() == 0 && !mEof)
-	{
-		if (!DecodeAppendOneFrame())
+		const int64_t ts = stream == mAudioStream && !seekSample ? mFirstPacketPts : origin + offset;
+		const int result = av_seek_frame(mFmt, stream, ts, AVSEEK_FLAG_BACKWARD);
+		if (result < 0)
 		{
-			break;
-		}
-	}
-	if (mHeadSample < 0 || mHeadSample > targetSample)
-	{
-		return false;
-	}
-
-	int64_t toDrop = targetSample - mHeadSample;
-	while (toDrop > 0)
-	{
-		if (LeftoverCount() == 0)
-		{
-			if (!DecodeAppendOneFrame())
-			{
-				break;
-			}
-			if (LeftoverCount() == 0)
-			{
-				continue;
-			}
-		}
-		const int64_t avail = LeftoverCount();
-		const int64_t d = (avail < toDrop) ? avail : toDrop;
-		if (d <= 0)
-		{
-			break;
-		}
-		mFront      += static_cast<size_t>(d);
-		mHeadSample += d;
-		toDrop      -= d;
-	}
-
-	return toDrop == 0;
-}
-
-
-bool AudioDecoder::SeekViaAudioIndex(int64_t targetSample)
-{
-	if (targetSample < 0)
-	{
-		targetSample = 0;
-	}
-
-
-	AVRational srBase = { 1, mSampleRate };
-	AVRational tb     = { mTimeBaseNum, mTimeBaseDen };
-	int64_t preroll = mSeekPrerollSamples;
-	bool haveSeekStart = false;
-
-	for (int attempt = 0; attempt < 2; attempt++)
-	{
-		const int64_t seekSample =
-			(targetSample > preroll) ? (targetSample - preroll) : 0;
-		int64_t ts = av_rescale_q(seekSample, srBase, tb) + mAudioStartTime;
-
-		const int seekResult = av_seek_frame(mFmt, mAudioStream, ts, AVSEEK_FLAG_BACKWARD);
-		if (seekResult < 0)
-		{
-			mLastReadError = seekResult;
+			mLastReadError = result;
 			return false;
 		}
-
 		avcodec_flush_buffers(mCodecCtx);
-		if (mHasPendingPacket)
-		{
-			av_packet_unref(mPendingPacket);
-			mHasPendingPacket = false;
-		}
-		for (size_t ch = 0; ch < mLeftover.size(); ch++)
-		{
-			mLeftover[ch].clear();
-		}
-		mFront		= 0;
-		mHeadSample	= -1;
-		mResync		= true;
-		mEof		= false;
-		mLastReadError = 0;
-		mFlushSent	= false;
-
-
-		while (LeftoverCount() == 0 && !mEof)
-		{
-			if (!DecodeAppendOneFrame())
-			{
-				break;
-			}
-		}
-		if (mHeadSample < 0)
-		{
-					return false;
-		}
-		if (mHeadSample <= targetSample || seekSample == 0)
-		{
-			haveSeekStart = true;
-			break;
-		}
-
-		preroll = (preroll > 0) ? (preroll * 2) : (static_cast<int64_t>(mSampleRate) / 5);
-		if (preroll > static_cast<int64_t>(mSampleRate))
-		{
-			preroll = static_cast<int64_t>(mSampleRate);
-		}
 	}
-
-	if (!haveSeekStart || mHeadSample > targetSample)
+	av_packet_unref(mPendingPacket);
+	mHasPendingPacket = false;
+	for (auto &plane : mLeftover)
+		plane.clear();
+	mFront = 0;
+	mFlushSent = false;
+	mDecodeFrom = seekSample - 5760; // Max Opus packet, 120 ms at 48 kHz.
+	if (!DecodeAppendOneFrame())
+		return false;
+	if (mHeadSample > targetSample)
 	{
 		mLastReadError = AVERROR_INVALIDDATA;
 		return false;
 	}
 
-	int64_t toDrop = targetSample - mHeadSample;
-	if (toDrop < 0)
+	while (mHeadSample < targetSample)
 	{
-		toDrop = 0;
+		if (!LeftoverCount() && !DecodeAppendOneFrame())
+			return false;
+		const int64_t drop = (std::min)(LeftoverCount(), targetSample - mHeadSample);
+		mFront += static_cast<size_t>(drop);
+		mHeadSample += drop;
 	}
-	while (toDrop > 0)
-	{
-		if (LeftoverCount() == 0)
-		{
-			if (!DecodeAppendOneFrame())
-			{
-				break;
-			}
-			if (LeftoverCount() == 0)
-			{
-				continue;
-			}
-		}
-		const int64_t avail = LeftoverCount();
-		const int64_t d = (avail < toDrop) ? avail : toDrop;
-		if (d <= 0)
-		{
-			break;
-		}
-		mFront      += static_cast<size_t>(d);
-		mHeadSample += d;
-		toDrop      -= d;
-	}
-	if (toDrop > 0)
-	{
-		if (mLastReadError == 0 && !mEof)
-		{
-			mLastReadError = AVERROR_INVALIDDATA;
-		}
-		return false;
-	}
-
 	return true;
 }
-
 
 int64_t AudioDecoder::ReadSamples(int64_t startSample, int64_t numSamples, float **out, int outChannels)
 {
@@ -790,6 +867,11 @@ int64_t AudioDecoder::ReadSamples(int64_t startSample, int64_t numSamples, float
 
 	if (out == nullptr || numSamples <= 0)
 	{
+		return 0;
+	}
+	if (static_cast<uint64_t>(numSamples) > SIZE_MAX / sizeof(float))
+	{
+		mLastReadError = AVERROR(EINVAL);
 		return 0;
 	}
 	if (startSample < 0)
@@ -813,8 +895,12 @@ int64_t AudioDecoder::ReadSamples(int64_t startSample, int64_t numSamples, float
 		return 0;
 	}
 
+	if (mAacExtra)
+	{
+		return ReadAac(startSample, numSamples, out, fillCh);
+	}
 
-	if (mHeadSample != startSample)
+	if (mResync || mHeadSample != startSample)
 	{
 		if (!SeekToSample(startSample))
 		{
@@ -853,8 +939,6 @@ int64_t AudioDecoder::ReadSamples(int64_t startSample, int64_t numSamples, float
 		mFront      += static_cast<size_t>(n);
 		mHeadSample += n;
 		delivered   += n;
-
-		CompactLeftover();
 	}
 
 	return delivered;

@@ -698,8 +698,9 @@ bool VideoDecoder::OpenInternal(bool allowHw, AVBufferRef* sharedDevice)
 		return false;
 	}
 
-	const AVCodec *defaultDec = nullptr;
-	mVideoStream = av_find_best_stream(mFmt, AVMEDIA_TYPE_VIDEO, -1, -1, &defaultDec, 0);
+	mVideoStream = WebMiereSingleVideoStream(mFmt);
+	const AVCodec *defaultDec = mVideoStream < 0 ? nullptr :
+		avcodec_find_decoder(mFmt->streams[mVideoStream]->codecpar->codec_id);
 	if (mVideoStream < 0 || defaultDec == nullptr)
 	{
 		Close();
@@ -805,10 +806,13 @@ bool VideoDecoder::OpenInternal(bool allowHw, AVBufferRef* sharedDevice)
 		{
 			return false;
 		}
-		// Each VP9 block supplies the color and mask for the same presentation time.
-		// Disable frame-thread delay so both decoders expose that pair together.
-		ctx->thread_count = hasAlpha ? 1 : 0;
-		ctx->thread_type  = FF_THREAD_FRAME | FF_THREAD_SLICE;
+		// Three threads keep NVDEC two frames ahead during conversion and D2H.
+		// One stalls the pipeline, while auto allocates excess threads and surfaces.
+		constexpr int kVp9HwFrameThreads = 3;
+		const bool vp9Hw = isVp9 && useHw && !hasAlpha;
+		// ReadAlphaFramePair needs zero delay to keep color and mask in lockstep.
+		ctx->thread_count = hasAlpha ? 1 : (vp9Hw ? kVp9HwFrameThreads : 0);
+		ctx->thread_type  = hasAlpha ? 0 : (FF_THREAD_FRAME | FF_THREAD_SLICE);
 
 		if (useHw)
 		{
@@ -1250,7 +1254,7 @@ int64_t VideoDecoder::previousKey(int64_t target) const
     return best;
 }
 
-void VideoDecoder::retainCurrent(bool coldGop)
+void VideoDecoder::retainCurrent(bool coldGop, bool requested)
 {
 #if WEBMIERE_ENABLE_NPP
     Nv12History* history = mEditing && mLinearRun < 3 ? &mEditing->surfaces : mWorkerTrail;
@@ -1260,7 +1264,7 @@ void VideoDecoder::retainCurrent(bool coldGop)
     if (!ValidateCudaNV12Frame(mFrame, nullptr, &device)) return;
     if (mAlphaCodec && (!ValidateCudaNV12Frame(mAlphaFrame, nullptr, &maskDevice) ||
         device != maskDevice || mFrame->pts != mAlphaFrame->pts)) return;
-    try { history->save(mCurrentFrame, mFrame, mAlphaFrame, device, coldGop); }
+    try { history->save(mCurrentFrame, mFrame, mAlphaFrame, device, coldGop, requested); }
     catch (const std::bad_alloc&) {} // optional retention never fails a decoded frame
 #endif
 }
@@ -1372,7 +1376,7 @@ void VideoDecoder::discardEditingCache()
         mEditing.reset();
     }
 #if WEBMIERE_ENABLE_DIAGNOSTICS
-    mStats.hostBytes = mStats.gpuBytes = mStats.gpuLimit = 0;
+    mStats.hostBytes = mStats.gpuBytes = mStats.gpuLimit = mStats.spillBytes = 0;
 #endif
 }
 
@@ -1427,7 +1431,10 @@ bool VideoDecoder::renderRequest(OutputKey key, const OutputPlanes& dst)
     }
     const bool recurring = mEditing && mEditing->rememberDemand(key);
     bool hit = false, fromSurface = false, ok = false;
-    if (mEditing) hit = ok = mEditing->getOutput(key, dst);
+    if (mEditing) {
+        if (mLinearRun < 3) mEditing->surfaces.touch(key.frame);
+        hit = ok = mEditing->getOutput(key, dst);
+    }
     if (!hit && mEditing && !(mHasFrame && key.frame == mCurrentFrame)) {
         if (const CachedSurface* entry = mEditing->surfaces.find(key.frame)) {
             ok = convertCached(key, dst, entry->color.get(), entry->mask.get());
@@ -1435,6 +1442,15 @@ bool VideoDecoder::renderRequest(OutputKey key, const OutputPlanes& dst)
                 fromSurface = true;
 #if WEBMIERE_ENABLE_DIAGNOSTICS
                 ++mStats.gpuHits;
+#endif
+            }
+        } else if (mUseHw) {
+            FrameRef color, mask;
+            if (mEditing->restore(key.frame, HasAlpha(), color, mask)) {
+                ok = convertCached(key, dst, color.get(), mask.get());
+                fromSurface = ok;
+#if WEBMIERE_ENABLE_DIAGNOSTICS
+                if (ok) ++mStats.spillHits;
 #endif
             }
         }
@@ -1467,6 +1483,13 @@ bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFram
     mFallbackReason = nullptr;
     if (!outView) return false;
 
+    // Check the delivered frame on the owning cursor, independent of get_format callbacks.
+    auto isSilentSwFallback = [&]() noexcept -> bool {
+        return !mAlphaCodec && mUseHw && mHasFrame && mFrame != nullptr &&
+               mFrame->format != AV_PIX_FMT_CUDA && !IsHwPixFmt(mFrame->format) &&
+               !mCancelEpoch;
+    };
+
     bool needSeek = !mHasFrame || targetFrame < mCurrentFrame;
     if (!needSeek && targetFrame - mCurrentFrame > 12) {
         const int64_t ahead = targetFrame - mCurrentFrame;
@@ -1477,6 +1500,10 @@ bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFram
                    key > mCurrentFrame + 12 || (key <= mCurrentFrame && ahead > 512);
     }
     if (needSeek && !SeekBeforeFrame(targetFrame)) return false;
+    if (isSilentSwFallback()) {
+        mFallbackReason = "hw-rejected-reopen-cpu";
+        return false;
+    }
     const bool coldGop = needSeek && !mCancelEpoch && mHasFrame && firstVisitToGop(mCurrentFrame) && mDistantRequest;
 #if WEBMIERE_ENABLE_DIAGNOSTICS
     if (coldGop) ++mStats.coldRuns;
@@ -1487,8 +1514,16 @@ bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFram
         if (cancelled() || (mCancelEpoch && ++steps > 128)) return false;
         if (!coldGop || targetFrame - mCurrentFrame < 8) retainCurrent(coldGop);
         if (!DecodeNext()) break;
+        if (isSilentSwFallback()) {
+            mFallbackReason = "hw-rejected-reopen-cpu";
+            return false;
+        }
     }
     if (!mHasFrame) return false;
+    if (isSilentSwFallback()) {
+        mFallbackReason = "hw-rejected-reopen-cpu";
+        return false;
+    }
     if (mCurrentFrame < targetFrame && !(mEofDrained && targetFrame - mCurrentFrame == 1)) return false;
     if (!ValidateDecodedFrameForView(mFrame)) return false;
     if (targetFrame < mCurrentFrame && !mIrregularTimeline) {
@@ -1496,7 +1531,7 @@ bool VideoDecoder::DecodeFrameToSurface(int64_t targetFrame, WebMiereDecodedFram
         mIrregularTimeline = true;
         discardEditingCache();
     }
-    if (targetFrame == mCurrentFrame) retainCurrent(coldGop);
+    if (targetFrame == mCurrentFrame) retainCurrent(coldGop, !mCancelEpoch);
     *outView = surfaceView(mFrame);
     return true;
 }

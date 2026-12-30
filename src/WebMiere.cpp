@@ -49,6 +49,7 @@ struct WebMiereInstanceLocks
 {
 	std::recursive_mutex			video;
 	std::recursive_mutex			audio;
+	std::recursive_mutex			sequentialAudio;
 	WebMiereHostMemoryAccount		hostMemory;
 };
 
@@ -178,6 +179,14 @@ WebMiereAudioLock(ImporterLocalRecP p)
 		return &reinterpret_cast<WebMiereInstanceLocks*>(p->locks)->audio;
 	}
 	return NULL;
+}
+
+
+static std::recursive_mutex *
+WebMiereSequentialAudioLock(ImporterLocalRecP p)
+{
+	return p && p->locks
+		? &reinterpret_cast<WebMiereInstanceLocks*>(p->locks)->sequentialAudio : nullptr;
 }
 
 
@@ -874,49 +883,116 @@ WebMiereResetFileInfoStreamFields(imFileInfoRec8 *fileInfo8)
 }
 
 
+// imQuietFile drops the OS handle, not the two SDK audio cursors. Keep
+// a snapshot in privateData to distinguish a reopen from a replacement.
+static BY_HANDLE_FILE_INFORMATION
+WebMiereSourceInfo(HANDLE file) noexcept
+{
+	BY_HANDLE_FILE_INFORMATION info{};
+	if (!GetFileInformationByHandle(file, &info)) return {};
+	return info;
+}
+
+static BY_HANDLE_FILE_INFORMATION
+WebMiereSourceInfo(const prUTF16Char *path) noexcept
+{
+	HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return {};
+	const auto info = WebMiereSourceInfo(file);
+	CloseHandle(file);
+	return info;
+}
+
+static bool
+WebMiereSameSource(const ImporterLocalRec& current, const BY_HANDLE_FILE_INFORMATION& next,
+	const prUTF16Char *path) noexcept
+{
+	const auto& old = current.sourceFile;
+	// An empty snapshot means the identity could not be obtained. Never
+	// resume solely because a different file occupies the same path.
+	return (next.nFileSizeHigh || next.nFileSizeLow) &&
+		old.dwVolumeSerialNumber == next.dwVolumeSerialNumber &&
+		old.nFileIndexHigh == next.nFileIndexHigh && old.nFileIndexLow == next.nFileIndexLow &&
+		old.nFileSizeHigh == next.nFileSizeHigh && old.nFileSizeLow == next.nFileSizeLow &&
+		CompareFileTime(&old.ftCreationTime, &next.ftCreationTime) == 0 &&
+		CompareFileTime(&old.ftLastWriteTime, &next.ftLastWriteTime) == 0 &&
+		(next.nFileIndexHigh || next.nFileIndexLow || std::wcscmp(current.filePath, path) == 0);
+}
+
+static bool
+WebMiereSameAudio(const MediaProbeInfo::AudioStreamProbeInfo& a,
+	const MediaProbeInfo::AudioStreamProbeInfo& b) noexcept
+{
+	return a.ffmpegStreamIndex == b.ffmpegStreamIndex && a.codec == b.codec &&
+		a.sampleRate == b.sampleRate && a.channels == b.channels &&
+		a.sourceSampleFrames == b.sourceSampleFrames && a.startTime == b.startTime &&
+		a.timeBaseNum == b.timeBaseNum && a.timeBaseDen == b.timeBaseDen &&
+		a.initialPaddingSamples == b.initialPaddingSamples &&
+		a.aac.firstPacketPts == b.aac.firstPacketPts && a.aac.firstPts == b.aac.firstPts &&
+		a.aac.length == b.aac.length;
+}
+
+static void
+WebMiereReleaseAudioDecoders(ImporterLocalRecP ldata)
+{
+	delete ldata->audioDecoder;
+	ldata->audioDecoder = nullptr;
+	if (ldata->sequentialAudioDecoder)
+	{
+		delete ldata->sequentialAudioDecoder;
+		ldata->sequentialAudioDecoder = nullptr;
+		WebMiereReleaseSequentialAudioHostMemory(ldata);
+	}
+}
+
 static bool
 WebMiereApplyProbeStreamMapping(
 	ImporterLocalRecP		ldata,
 	const MediaProbeInfo	&probe,
-	csSDK_int32				premiereStreamIdx)
+	csSDK_int32				premiereStreamIdx,
+	const prUTF16Char		*path,
+	const BY_HANDLE_FILE_INFORMATION& source)
 {
-	if (ldata == NULL)
-	{
-		return false;
-	}
-
 	const int streamCount = (probe.audioStreamCount > 0) ? probe.audioStreamCount : 1;
-	if (premiereStreamIdx < 0 || premiereStreamIdx >= streamCount)
-	{
+	if (!ldata || premiereStreamIdx < 0 || premiereStreamIdx >= streamCount)
 		return false;
-	}
+	const auto pathLength = wcsnlen(path, _countof(ldata->filePath));
+	if (pathLength == _countof(ldata->filePath)) return false;
 
+	// Publish path, mapping and both positions together. A metadata refresh
+	// must not discard buffered PCM or rewind either independent reader.
+	WebMiereScopedLock videoLock(WebMiereVideoLock(ldata));
+	WebMiereScopedLock normalLock(WebMiereAudioLock(ldata));
+	WebMiereScopedLock sequentialLock(WebMiereSequentialAudioLock(ldata));
+	const bool sameSource = WebMiereSameSource(*ldata, source, path);
+	const auto *audio = probe.audioStreamCount ? &probe.audioStreams[premiereStreamIdx] : nullptr;
+	if (!sameSource || !audio || !ldata->hasAudio || ldata->premiereStreamIdx != premiereStreamIdx ||
+		!WebMiereSameAudio(ldata->audio, *audio))
+	{
+		WebMiereReleaseAudioDecoders(ldata);
+		ldata->savedAudioPosition = 0;
+		ldata->savedSequentialAudioPosition = 0;
+	}
+	if (!sameSource)
+	{
+		delete ldata->decoder;
+		ldata->decoder = nullptr;
+		ldata->frameRatePrTime = 0;
+	}
+	std::wmemmove(ldata->filePath, path, pathLength + 1);
+	ldata->sourceFile = source;
 	ldata->premiereStreamIdx = premiereStreamIdx;
 	ldata->hasVideo = (premiereStreamIdx == 0) ? kPrTrue : kPrFalse;
 	ldata->hasAlpha = ldata->hasVideo && probe.hasAlpha;
-	ldata->hasAudio = (probe.audioStreamCount > 0) ? kPrTrue : kPrFalse;
+	ldata->hasAudio = audio ? kPrTrue : kPrFalse;
+	ldata->audio = audio ? *audio : MediaProbeInfo::AudioStreamProbeInfo{};
 	ldata->width = probe.width;
 	ldata->height = probe.height;
 	ldata->frameRateScale = probe.frameRateNum;
 	ldata->frameRateSampleSize = probe.frameRateDen;
 	ldata->numFrames = static_cast<csSDK_int64>(probe.numFrames);
-
-	ldata->audioSampleRate = 0.0f;
-	ldata->numChannels = 0;
-	ldata->numSampleFrames = 0;
-	ldata->ffmpegAudioStreamIndex = -1;
-	if (ldata->hasAudio)
-	{
-		const MediaProbeInfo::AudioStreamProbeInfo &audio =
-			probe.audioStreams[premiereStreamIdx];
-		ldata->audioSampleRate = static_cast<float>(audio.sampleRate);
-		ldata->numChannels = audio.channels;
-		ldata->numSampleFrames = static_cast<PrAudioSample>(audio.sourceSampleFrames);
-		ldata->ffmpegAudioStreamIndex = audio.ffmpegStreamIndex;
-	}
-
-	ldata->savedAudioPosition = 0;
-	ldata->savedSequentialAudioPosition = 0;
 	return true;
 }
 
@@ -1015,17 +1091,8 @@ ReleaseOpenResources(
 		}
 		{
 			WebMiereScopedLock lock(WebMiereAudioLock(ldata));
-			if (ldata->audioDecoder)
-			{
-				delete ldata->audioDecoder;
-				ldata->audioDecoder = NULL;
-			}
-			if (ldata->sequentialAudioDecoder)
-			{
-				delete ldata->sequentialAudioDecoder;
-				ldata->sequentialAudioDecoder = NULL;
-				WebMiereReleaseSequentialAudioHostMemory(ldata);
-			}
+			WebMiereScopedLock sequentialLock(WebMiereSequentialAudioLock(ldata));
+			WebMiereReleaseAudioDecoders(ldata);
 		}
 	}
 
@@ -1079,28 +1146,6 @@ WebMiereFiletypeForPath(const prUTF16Char *path)
 	}
 
 	return WEBMIERE_FILETYPE_WEBM;
-}
-
-
-static bool
-WebMiereCopyFilePath(
-	prUTF16Char			*dst,
-	size_t				dstCount,
-	const prUTF16Char	*src)
-{
-	if (dst == NULL || dstCount == 0 || src == NULL)
-	{
-		return false;
-	}
-
-	size_t i = 0;
-	for (; i + 1 < dstCount && src[i] != 0; i++)
-	{
-		dst[i] = src[i];
-	}
-	dst[i] = 0;
-
-	return src[i] == 0;
 }
 
 
@@ -2061,20 +2106,6 @@ SDKGetInfo8(
 		return imMemErr;
 	}
 
-	if (!WebMiereCopyFilePath(ldata->filePath,
-						  sizeof(ldata->filePath) / sizeof(ldata->filePath[0]),
-						  fileAccessInfo8->filepath))
-	{
-		if (freshAlloc)
-		{
-			WebMiereFreeLocks(ldataH);
-			handleLock.Unlock();
-			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileInfo8->privatedata);
-		}
-		return imBadFile;
-	}
-
-
 	if (!WebMiereAcquireCoreSuites(stdParms, ldata))
 	{
 		if (freshAlloc)
@@ -2087,7 +2118,11 @@ SDKGetInfo8(
 		return imOtherErr;
 	}
 
-	if (!WebMiereApplyProbeStreamMapping(ldata, probe, fileInfo8->streamIdx))
+	WebMiereHostMemorySyncGuard memSync;
+	if (!freshAlloc) memSync.Attach(ldata);
+	const auto source = WebMiereSourceInfo(fileAccessInfo8->filepath);
+	if (!WebMiereApplyProbeStreamMapping(ldata, probe, fileInfo8->streamIdx,
+		fileAccessInfo8->filepath, source))
 	{
 		if (freshAlloc)
 		{
@@ -2096,7 +2131,7 @@ SDKGetInfo8(
 			handleLock.Unlock();
 			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileInfo8->privatedata);
 		}
-		return imBadStreamIndex;
+		return imBadFile;
 	}
 	if (!WebMiereEnsureFrameRatePrTime(ldata))
 	{
@@ -2155,10 +2190,10 @@ SDKGetInfo8(
 	if (ldata->hasAudio)
 	{
 		fileInfo8->hasAudio				= kPrTrue;
-		fileInfo8->audInfo.numChannels	= ldata->numChannels;
-		fileInfo8->audInfo.sampleRate	= ldata->audioSampleRate;
+		fileInfo8->audInfo.numChannels	= ldata->audio.channels;
+		fileInfo8->audInfo.sampleRate	= static_cast<float>(ldata->audio.sampleRate);
 		fileInfo8->audInfo.sampleType	= kPrAudioSampleType_Compressed;
-		fileInfo8->audDuration			= ldata->numSampleFrames;
+		fileInfo8->audDuration			= ldata->audio.sourceSampleFrames;
 	}
 
 	if (premiereStreamCount > 1)
@@ -2231,7 +2266,6 @@ SDKOpenFile8(
 		ldata->fileRef = imInvalidHandleValue;
 		ldata->premiereStreamIdx = fileOpenRec8->inStreamIdx;
 		ldata->hasVideo = (fileOpenRec8->inStreamIdx == 0) ? kPrTrue : kPrFalse;
-		ldata->ffmpegAudioStreamIndex = -1;
 	}
 	if (!WebMiereEnsureLocks(ldata))
 	{
@@ -2259,20 +2293,6 @@ SDKOpenFile8(
 	}
 
 
-	if (!WebMiereCopyFilePath(ldata->filePath,
-						  sizeof(ldata->filePath) / sizeof(ldata->filePath[0]),
-						  fileOpenRec8->fileinfo.filepath))
-	{
-		if (freshAlloc)
-		{
-			WebMiereFreeLocks(ldataH);
-			handleLock.Unlock();
-			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
-		}
-		*fileRef = imInvalidHandleValue;
-		fileOpenRec8->fileinfo.fileref = imInvalidHandleValue;
-		return imBadFile;
-	}
 	DWORD desiredAccess = 0;
 	DWORD shareMode = FILE_SHARE_READ;
 	if (fileOpenRec8->inReadWrite == kPrOpenFileAccess_ReadOnly)
@@ -2329,20 +2349,29 @@ SDKOpenFile8(
 	fileOpenRec8->fileinfo.filetype	= WebMiereFiletypeForPath(fileOpenRec8->fileinfo.filepath);
 	fileOpenRec8->outExtraMemoryUsage = 0;
 
-	if (freshAlloc)
+	// Re-probe on AAC reopen so an old timestamp grid cannot be reused
+	// across a quiet/relink cycle. No PCM or per-AU index is built here.
+	const auto source = WebMiereSourceInfo(h);
+	if (freshAlloc || ldata->audio.codec == WEBMIERE_CODEC_AAC ||
+		!WebMiereSameSource(*ldata, source, fileOpenRec8->fileinfo.filepath) ||
+		std::wcscmp(ldata->filePath, fileOpenRec8->fileinfo.filepath) != 0)
 	{
 		MediaProbeInfo probe;
 		std::string probeErr;
 		if (!ProbeMedia(fileOpenRec8->fileinfo.filepath, &probe, &probeErr) ||
-			!WebMiereApplyProbeStreamMapping(ldata, probe, fileOpenRec8->inStreamIdx))
+			!WebMiereApplyProbeStreamMapping(ldata, probe, fileOpenRec8->inStreamIdx,
+				fileOpenRec8->fileinfo.filepath, source))
 		{
 			ReleaseOpenResources(ldata, fileRef);
 			ldata->fileRef					= imInvalidHandleValue;
 			*fileRef						= imInvalidHandleValue;
 			fileOpenRec8->fileinfo.fileref	= imInvalidHandleValue;
-			WebMiereFreeLocks(ldataH);
-			handleLock.Unlock();
-			WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+			if (freshAlloc)
+			{
+				WebMiereFreeLocks(ldataH);
+				handleLock.Unlock();
+				WebMiereDisposePrivateDataHandle(stdParms, ldataH, &fileOpenRec8->privatedata);
+			}
 			return imBadFile;
 		}
 	}
@@ -2762,9 +2791,9 @@ SDKReadAudioSamples(
 		return imOtherErr;
 	}
 
-	const csSDK_int32	numChannels	= (*ldataH)->numChannels;
+	const csSDK_int32	numChannels	= (*ldataH)->audio.channels;
 	const int64_t		reqSize		= static_cast<int64_t>(audioRec7->size);
-	const PrAudioSample	total		= (*ldataH)->numSampleFrames;
+	const PrAudioSample	total		= (*ldataH)->audio.sourceSampleFrames;
 
 	if (numChannels < 0 || numChannels > 2)
 	{
@@ -2787,7 +2816,7 @@ SDKReadAudioSamples(
 	}
 
 
-	if (reqSize <= 0 || numChannels <= 0 || (*ldataH)->audioSampleRate <= 0.0f)
+	if (reqSize <= 0 || numChannels <= 0 || (*ldataH)->audio.sampleRate <= 0)
 	{
 		return malNoError;
 	}
@@ -2831,11 +2860,15 @@ SDKReadAudioSamples(
 	}
 	if (decodeSize > 0)
 	{
-		ad->ReadSamples(static_cast<int64_t>(startSample), decodeSize, audioRec7->buffer, numChannels);
+		const int64_t delivered = ad->ReadSamples(static_cast<int64_t>(startSample),
+			decodeSize, audioRec7->buffer, numChannels);
 		if (ad->HadReadError())
 		{
 			return imFileReadFailed;
 		}
+		// Only samples after the published end may be synthesized as silence.
+		if ((*ldataH)->audio.aac.length > 0 && delivered != decodeSize)
+			return imDecompressionError;
 	}
 
 
@@ -2919,7 +2952,7 @@ SDKResetSequentialAudio(
 	}
 	memSync.Attach(ldata);
 
-	WebMiereScopedLock lock(WebMiereAudioLock(ldata));
+	WebMiereScopedLock lock(WebMiereSequentialAudioLock(ldata));
 	if (ldata->sequentialAudioDecoder != NULL)
 	{
 		delete ldata->sequentialAudioDecoder;
@@ -2964,7 +2997,7 @@ SDKGetSequentialAudio(
 	}
 	memSync.Attach(ldata);
 
-	WebMiereScopedLock lock(WebMiereAudioLock(ldata));
+	WebMiereScopedLock lock(WebMiereSequentialAudioLock(ldata));
 	AudioDecoder *ad = EnsureSequentialAudioDecoder(ldataH);
 	return SDKReadAudioSamples(ldataH, audioRec7, ad, &ldata->savedSequentialAudioPosition);
 }
@@ -3013,7 +3046,7 @@ EnsureAudioDecoder(ImporterLocalRecH ldataH)
 	{
 		return NULL;
 	}
-	if (!(*ldataH)->hasAudio || (*ldataH)->ffmpegAudioStreamIndex < 0)
+	if (!(*ldataH)->hasAudio || (*ldataH)->audio.ffmpegStreamIndex < 0)
 	{
 		return NULL;
 	}
@@ -3025,7 +3058,8 @@ EnsureAudioDecoder(ImporterLocalRecH ldataH)
 		try
 		{
 			std::unique_ptr<AudioDecoder> ad(new AudioDecoder());
-			if (!ad->Open((*ldataH)->filePath, (*ldataH)->ffmpegAudioStreamIndex))
+			if (!ad->Open((*ldataH)->filePath, (*ldataH)->audio.ffmpegStreamIndex,
+						  (*ldataH)->audio.aac.length > 0 ? &(*ldataH)->audio.aac : nullptr))
 			{
 				return NULL;
 			}
@@ -3048,19 +3082,20 @@ EnsureSequentialAudioDecoder(ImporterLocalRecH ldataH)
 	{
 		return NULL;
 	}
-	if (!(*ldataH)->hasAudio || (*ldataH)->ffmpegAudioStreamIndex < 0)
+	if (!(*ldataH)->hasAudio || (*ldataH)->audio.ffmpegStreamIndex < 0)
 	{
 		return NULL;
 	}
 
-	WebMiereScopedLock lock(WebMiereAudioLock(ldataH));
+	WebMiereScopedLock lock(WebMiereSequentialAudioLock(*ldataH));
 
 	if ((*ldataH)->sequentialAudioDecoder == NULL)
 	{
 		try
 		{
 			std::unique_ptr<AudioDecoder> ad(new AudioDecoder());
-			if (!ad->Open((*ldataH)->filePath, (*ldataH)->ffmpegAudioStreamIndex))
+			if (!ad->Open((*ldataH)->filePath, (*ldataH)->audio.ffmpegStreamIndex,
+						  (*ldataH)->audio.aac.length > 0 ? &(*ldataH)->audio.aac : nullptr))
 			{
 				return NULL;
 			}
@@ -3433,7 +3468,8 @@ TryGetSourceVideoYUV420P(
 extern "C" __declspec(dllexport) bool WebMiereReadCacheStats(imStdParms* parms, void* privateData,
                                                              CacheStats* out, size_t size)
 {
-    if (!out || (size != sizeof(CacheStats) && size != kCacheStatsV1Size) || !privateData || !WebMiereHasMemoryFuncs(parms)) return false;
+    if (!out || (size != sizeof(CacheStats) && size != kCacheStatsV1Size && size != kCacheStatsV2Size) ||
+        !privateData || !WebMiereHasMemoryFuncs(parms)) return false;
     WebMiereHandleLock handle(parms, reinterpret_cast<ImporterLocalRecH>(privateData));
     auto* local = handle.Get();
     if (!local || !local->locks) return false;
